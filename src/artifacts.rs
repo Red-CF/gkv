@@ -147,7 +147,7 @@ pub fn image_links(pods: &[ResourceView]) -> Vec<ImageLink> {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            for (i, spec) in specs.iter().enumerate() {
+            for spec in specs.iter() {
                 let name = spec
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -158,8 +158,11 @@ pub fn image_links(pods: &[ResourceView]) -> Vec<ImageLink> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                // El plan exige emparejar por nombre de contenedor: el
+                // orden de los arrays no está garantizado.
                 let observed_digest = statuses
-                    .get(i)
+                    .iter()
+                    .find(|st| st.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
                     .and_then(|st| st.get("imageID"))
                     .and_then(|v| v.as_str())
                     .and_then(parse_artifact_ref)

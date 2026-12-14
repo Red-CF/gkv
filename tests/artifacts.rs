@@ -151,3 +151,43 @@ fn uso_cuenta_solo_digest_observado() {
     let counts = version_usage(&[version("91ab", &["v1"]), version("70cf", &[])], &links);
     assert_eq!(counts, vec![1, 0], "sólo la versión observada cuenta usage");
 }
+
+#[test]
+fn contenedores_se_emparejan_por_nombre_no_por_orden() {
+    // El spec y el status llegan en distinto orden: el plan exige el
+    // emparejamiento por nombre de contenedor.
+    let p = pod(serde_json::json!({
+        "kind": "Pod",
+        "metadata": {"name": "p", "namespace": "app", "uid": "u"},
+        "spec": {"containers": [
+            {"name": "server", "image": "europe-docker.pkg.dev/p/r/api:srv"},
+            {"name": "sidecar", "image": "europe-docker.pkg.dev/p/r/api:car"}
+        ]},
+        "status": {"containerStatuses": [
+            {"name": "sidecar",
+             "imageID": "docker-pullable://europe-docker.pkg.dev/p/r/api@sha256:0001"},
+            {"name": "server",
+             "imageID": "docker-pullable://europe-docker.pkg.dev/p/r/api@sha256:91ab"}
+        ]}
+    }));
+    let links = image_links(std::slice::from_ref(&p));
+    let server = links.iter().find(|l| l.container == "server").unwrap();
+    assert_eq!(
+        server.observed_digest.as_deref(),
+        Some("91ab"),
+        "digest del nombre correcto"
+    );
+    let sidecar = links.iter().find(|l| l.container == "sidecar").unwrap();
+    assert_eq!(sidecar.observed_digest.as_deref(), Some("0001"));
+    // Y el init también entra con su lista propia.
+    let init_p = pod(serde_json::json!({
+        "kind": "Pod",
+        "metadata": {"name": "pi", "namespace": "app", "uid": "u2"},
+        "spec": {"initContainers": [{"name": "m",
+            "image": "europe-docker.pkg.dev/p/r/api:init"}]},
+        "status": {"initContainerStatuses": [{"name": "m",
+            "imageID": "docker-pullable://europe-docker.pkg.dev/p/r/api@sha256:init1"}]}
+    }));
+    let links = image_links(std::slice::from_ref(&init_p));
+    assert_eq!(links[0].observed_digest.as_deref(), Some("init1"));
+}

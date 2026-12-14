@@ -109,14 +109,11 @@ fn draw_resources(frame: &mut ratatui::Frame, area: Rect, app: &App) {
                 "{marker}{:<7} {:9} {:12} {:16} {}",
                 gkv::model::severity(r).label(),
                 r.kind,
-                // Corte seguro en caracteres: los nombres K8s son ASCII,
-                // pero el corte por bytes rompería en UTF-8 ajeno.
+                // 12 primeros caracteres (no bytes: un índice de char
+                // como índice de bytes partiría a mitad de acento).
                 {
-                    let mut cut = r.name.chars().count().min(12);
-                    while !r.name.is_char_boundary(r.name[..cut].len()) {
-                        cut -= 1;
-                    }
-                    &r.name[..cut]
+                    let shown: String = r.name.chars().take(12).collect();
+                    shown
                 },
                 r.namespace,
                 r.state

@@ -271,7 +271,10 @@ impl Gcloud {
                 source: "gcloud versions",
             })?;
 
-        let tags_stdout = self
+        // La segunda lectura es independiente: si tags falla, las
+        // versiones ya cargadas no se pierden; los tags quedan vacíos y
+        // la vista usará los embebidos en las versiones.
+        let tags: Vec<ArtifactTag> = match self
             .json(
                 &[
                     "artifacts".to_string(),
@@ -285,11 +288,11 @@ impl Gcloud {
                 ],
                 "gcloud tags",
             )
-            .await?;
-        let tags: Vec<ArtifactTag> =
-            serde_json::from_str(&tags_stdout).map_err(|_| SourceError::NotJson {
-                source: "gcloud tags",
-            })?;
+            .await
+        {
+            Ok(stdout) => serde_json::from_str(&stdout).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         Ok((versions, tags))
     }
 }

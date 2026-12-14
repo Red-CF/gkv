@@ -641,9 +641,13 @@ impl App {
         };
         let (uid, namespace) = selected;
         if self.events_for_uid.as_deref() == Some(uid.as_str())
-            && !matches!(self.events_state.state, LoadState::Loading)
+            && matches!(
+                self.events_state.state,
+                LoadState::Ready | LoadState::Empty | LoadState::Loading
+            )
         {
-            return; // ya cargados, no duplicar procesos
+            return; // ya cargados (o en vuelo): no duplicar procesos.
+                    // En Error o Stale un nuevo e reintenta en vez de bloquearse.
         }
         if self.pending_events {
             return;
@@ -781,6 +785,9 @@ impl App {
                 match result {
                     Ok(repos) => {
                         self.art_repos = repos;
+                        self.art_repo_sel = self
+                            .art_repo_sel
+                            .min(self.art_repos.len().saturating_sub(1));
                         self.art_repos_state = ready_or_empty(&self.art_repos);
                     }
                     Err(e) => {
@@ -801,6 +808,9 @@ impl App {
                 match result {
                     Ok(packages) => {
                         self.art_packages = packages;
+                        self.art_package_sel = self
+                            .art_package_sel
+                            .min(self.art_packages.len().saturating_sub(1));
                         self.art_packages_state = ready_or_empty(&self.art_packages);
                     }
                     Err(e) => {
@@ -823,6 +833,9 @@ impl App {
                 match result {
                     Ok(load) => {
                         self.art_versions = load.versions;
+                        self.art_version_sel = self
+                            .art_version_sel
+                            .min(self.art_versions.len().saturating_sub(1));
                         self.art_versions_state = ready_or_empty(&self.art_versions);
                         self.art_tag_time = Some(hhmmss(load.tag_time));
                     }
