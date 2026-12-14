@@ -12,18 +12,15 @@ const NAMESPACES_FIXTURE: &str = include_str!("fixtures/namespaces.json");
 const RESOURCES_FIXTURE: &str = include_str!("fixtures/resources.json");
 const NODES_FIXTURE: &str = include_str!("fixtures/nodes.json");
 
-fn fake_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+/// El fixture viaja dentro del cuerpo del script (heredoc), nunca por
+/// una variable de entorno del proceso de test: los tests corren en
+/// paralelo y una variable compartida los cruza.
+fn fake_script(dir: &std::path::Path, name: &str, stdout: &str) -> String {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
+    let body = format!("#!/bin/bash\ncat <<'GKV_EOF'\n{stdout}\nGKV_EOF\n");
+    std::fs::write(&path, body).unwrap();
     std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
     path.to_string_lossy().into_owned()
-}
-
-fn fixture_path(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, content).unwrap();
-    std::env::set_var("GKV_FIXTURE", &path);
-    path
 }
 
 fn gcloud(bin: &str) -> Gcloud {
@@ -37,10 +34,9 @@ fn kubectl(bin: &str) -> Kubectl {
 #[tokio::test]
 async fn gcloud_devuelve_proyectos_y_clustes_de_fixtures() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = fake_script(dir.path(), "gcloud", r#"cat "$GKV_FIXTURE""#);
+    let fake = fake_script(dir.path(), "gcloud", PROJECTS_FIXTURE.trim_end());
     let g = gcloud(&fake);
 
-    fixture_path(dir.path(), "projects.json", PROJECTS_FIXTURE);
     let projects = g.projects().await.expect("projects parse");
     assert_eq!(projects.len(), 2);
     assert_eq!(
@@ -56,8 +52,8 @@ async fn gcloud_devuelve_proyectos_y_clustes_de_fixtures() {
     assert!(!partial);
     assert_eq!(limited.len(), 2);
 
-    fixture_path(dir.path(), "clusters.json", CLUSTERS_FIXTURE);
-    let clusters = g
+    let clusters_fake = fake_script(dir.path(), "gcloud-clusters", CLUSTERS_FIXTURE.trim_end());
+    let clusters = gcloud(&clusters_fake)
         .clusters("example-dev-platform")
         .await
         .expect("clusters parse");
@@ -71,7 +67,7 @@ async fn gcloud_devuelve_proyectos_y_clustes_de_fixtures() {
 #[tokio::test]
 async fn gcloud_activo_devuelve_el_proyecto_configurado() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = fake_script(dir.path(), "gcloud", "echo '  demo-proj  '");
+    let fake = fake_script(dir.path(), "gcloud", "demo-proj");
     assert_eq!(
         gcloud(&fake).active_project().await.expect("active"),
         "demo-proj"
@@ -82,20 +78,32 @@ async fn gcloud_activo_devuelve_el_proyecto_configurado() {
 async fn gcloud_distingue_permiso_timeout_json_invalido() {
     let dir = tempfile::tempdir().unwrap();
 
-    let denied = fake_script(
-        dir.path(),
-        "gcloud-denied",
-        "echo 'ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message=Required \"container.clusters.list\" permission(s)' >&2; exit 1",
-    );
-    let err = gcloud(&denied).clusters("x").await.unwrap_err();
+    let denied = dir.path().join("gcloud-denied");
+    std::fs::write(
+        &denied,
+        "#!/bin/bash\necho 'ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message=Required \"container.clusters.list\" permission(s)' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&denied, Permissions::from_mode(0o755)).unwrap();
+    let err = gcloud(&denied.to_string_lossy())
+        .clusters("x")
+        .await
+        .unwrap_err();
     assert!(matches!(err, SourceError::Denied { .. }), "got {err:?}");
 
-    let sleeper = fake_script(dir.path(), "gcloud-slow", "sleep 30");
-    let slow = Gcloud::new(sleeper, Duration::from_millis(400)).unwrap();
+    let _ = fake_script(dir.path(), "unused-file", "placeholder");
+    let path_slow = dir.path().join("gcloud-slow");
+    std::fs::write(&path_slow, "#!/bin/bash\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&path_slow, Permissions::from_mode(0o755)).unwrap();
+    let slow = Gcloud::new(
+        path_slow.to_string_lossy().into_owned(),
+        Duration::from_millis(400),
+    )
+    .unwrap();
     let err = slow.projects().await.unwrap_err();
     assert!(matches!(err, SourceError::Timeout { .. }), "got {err:?}");
 
-    let garbage = fake_script(dir.path(), "gcloud-garbage", "echo 'not json at all'");
+    let garbage = fake_script(dir.path(), "gcloud-garbage", "not json at all");
     let err = gcloud(&garbage).projects().await.unwrap_err();
     assert!(matches!(err, SourceError::NotJson { .. }), "got {err:?}");
 }
@@ -103,38 +111,49 @@ async fn gcloud_distingue_permiso_timeout_json_invalido() {
 #[tokio::test]
 async fn kubectl_carga_contextos_namespaces_y_recursos() {
     let dir = tempfile::tempdir().unwrap();
-    let k = kubectl(&fake_script(
-        dir.path(),
-        "kc-list",
-        "printf 'gke_a\\nb\\n\\nc\\n'",
-    ));
+    // stdout por heredoc con varias líneas: printf via script body
+    let list_path = dir.path().join("kc-list");
+    std::fs::write(&list_path, "#!/bin/bash\nprintf 'gke_a\\nb\\n\\nc\\n'\n").unwrap();
+    std::fs::set_permissions(&list_path, Permissions::from_mode(0o755)).unwrap();
+    let k = kubectl(&list_path.to_string_lossy());
     assert_eq!(
         k.contexts().await.expect("contexts"),
         vec!["gke_a", "b", "c"]
     );
 
-    let current = fake_script(dir.path(), "kc-cur", "echo '  ctx-demo  '");
+    let current = fake_script(dir.path(), "kc-cur", "ctx-demo");
     assert_eq!(
         kubectl(&current).current_context().await.expect("current"),
         "ctx-demo"
     );
 
-    let k2 = kubectl(&fake_script(dir.path(), "kc-ns", r#"cat "$GKV_FIXTURE""#));
-    fixture_path(dir.path(), "namespaces.json", NAMESPACES_FIXTURE);
+    let k2 = kubectl(&fake_script(
+        dir.path(),
+        "kc-ns",
+        NAMESPACES_FIXTURE.trim_end(),
+    ));
     assert_eq!(
         k2.namespaces("ctx").await.expect("namespaces"),
         vec!["default", "app"]
     );
 
-    fixture_path(dir.path(), "resources.json", RESOURCES_FIXTURE);
-    let items = k2.resources("ctx").await.expect("resources");
+    let k3 = kubectl(&fake_script(
+        dir.path(),
+        "kc-res",
+        RESOURCES_FIXTURE.trim_end(),
+    ));
+    let items = k3.resources("ctx").await.expect("resources");
     assert_eq!(items.len(), 8, "todos los kinds del fixture");
     let pods: Vec<_> = items.iter().filter(|v| v.kind == "Pod").collect();
     assert_eq!(pods.len(), 2);
     assert!(pods.iter().any(|p| p.state.contains("CrashLoopBackOff")));
 
-    fixture_path(dir.path(), "nodes.json", NODES_FIXTURE);
-    let nodes = k2.nodes("ctx").await.expect("nodes");
+    let k4 = kubectl(&fake_script(
+        dir.path(),
+        "kc-nodes",
+        NODES_FIXTURE.trim_end(),
+    ));
+    let nodes = k4.nodes("ctx").await.expect("nodes");
     assert_eq!(nodes.len(), 2);
     assert!(nodes.iter().any(|n| n.state.contains("True")));
 }

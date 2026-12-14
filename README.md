@@ -11,11 +11,11 @@ Project, context, namespace and the origin of every snapshot stay visible
 while you navigate. It never modifies the kubeconfig, the active context,
 cluster resources or the local credentials.
 
-Under development. Implemented so far: the M0 command contract with
-fixtures (`docs/COMMANDS.md`), the M1 terminal shell with static sample
-data, and the M2 process runner plus the gcloud and kubectl sources
-with parsers and fake-binary tests. The TUI does not call those sources
-yet: the connection arrives with M3.
+Under development. The current code implements the milestone plan
+through M4: the command contract with fixtures (`docs/COMMANDS.md`),
+the terminal shell, the process runner with gcloud and kubectl
+sources, the navigable route with pickers and refresh, and the
+relation tree with per-object events. See Status for the full list.
 
 ## Why
 
@@ -34,15 +34,35 @@ Google Cloud and Kubernetes answers that question faster.
   Prepare contexts outside of gkv.
 - macOS or Linux.
 
-## Build and run
+## Run
+
+If you have `gkv` on crates.io's published version and a Rust
+toolchain, install it and the binary joins your PATH:
 
 ```sh
-cargo build --release
-./target/release/gkv
+cargo install gkv
 ```
 
-Flags: `--project`, `--context`, `--namespace`, `--timeout` (seconds per
-source process, default 30).
+For this repository's code instead, build and install locally:
+
+```sh
+cargo install --locked --path .
+```
+
+Either way the executable is `gkv`. While developing, a plain
+`cargo run` also works without installing anything.
+
+```sh
+gkv                          # uses the active gcloud project,
+                             # the current kubectl context, all namespaces
+gkv --project my-project     # explicit Google Cloud project
+gkv --context gke_x_y_z      # explicit kubectl context
+gkv --namespace production   # start filtered to one namespace
+gkv --timeout 10             # seconds per source process (default 30)
+```
+
+The flags only choose what gkv reads inside its own invocation. They
+never run `use-context` or any other kubeconfig mutation.
 
 ## Keys
 
