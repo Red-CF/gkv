@@ -30,12 +30,19 @@ Google Cloud and Kubernetes answers that question faster.
 
 ## Prerequisites
 
-- `gcloud` installed and authenticated, with at least read access to the
-  projects involved.
-- `kubectl` installed, with at least one GKE context already prepared.
-  gkv does not run `get-credentials`, `use-context` or `set-context`.
-  Prepare contexts outside of gkv.
+- `gcloud` installed and authenticated (gkv calls `projects list`,
+  `container clusters list` and the `artifacts` commands). At least
+  read access to the projects involved.
+- `kubectl` installed, with at least one GKE context already prepared
+  (gkv calls `config get-contexts`, `get <resources>` and
+  `get events`). gkv does not run `get-credentials`, `use-context` or
+  `set-context`: prepare the contexts outside of gkv, with kubectl's
+  own flow, before starting.
 - macOS or Linux.
+
+When a source fails, the footer names it and proposes an action:
+install the missing binary, review the IAM role behind a 403, or
+retry with a longer `--timeout`.
 
 ## Run
 
@@ -62,6 +69,7 @@ gkv --project my-project     # explicit Google Cloud project
 gkv --context gke_x_y_z      # explicit kubectl context
 gkv --namespace production   # start filtered to one namespace
 gkv --timeout 10             # seconds per source process (default 30)
+gkv --refresh 30             # auto-refresh every 30 s; 0 disables it
 ```
 
 Inside the app, `a` opens the Artifact Registry screen: repositories

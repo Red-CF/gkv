@@ -370,3 +370,58 @@ pub struct ArtifactTag {
     /// Referencia de versión de la API por la que se une, no por string.
     pub version: String,
 }
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+
+    #[test]
+    fn lista_vacia_es_empty_y_no_error() {
+        let clusters: Vec<GkeCluster> = serde_json::from_str("[]").unwrap();
+        assert!(clusters.is_empty());
+        // Un proyecto sin permisos llega como Error, no como lista vacía;
+        // el mapping lo cubre el test de integración con binarios falsos.
+        let repos: Vec<ArtifactRepository> = serde_json::from_str(
+            r#"[{"name": "projects/p/locations/europe/repositories/r", "format": "DOCKER", "mode": "STANDARD_REPOSITORY"}]"#,
+        )
+        .unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].location(), "europe");
+        assert_eq!(repos[0].repo_name(), "r");
+        assert!(repos[0].drillable());
+        let non_docker: ArtifactRepository = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/maven-repo",
+            "format": "MAVEN",
+            "mode": "STANDARD_REPOSITORY"
+        }))
+        .unwrap();
+        // El drill-down de versiones no se abre fuera de Docker standard.
+        assert!(!non_docker.drillable());
+        let remote: ArtifactRepository = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/proxy",
+            "format": "DOCKER",
+            "mode": "REMOTE_REPOSITORY"
+        }))
+        .unwrap();
+        assert!(!remote.drillable());
+    }
+
+    #[test]
+    fn version_une_package_path_y_digest_por_la_api() {
+        let v: ArtifactVersion = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/r/packages/api/versions/sha256:91ab5b8d"
+        }))
+        .unwrap();
+        assert_eq!(v.digest().as_deref(), Some("91ab5b8d"));
+        assert_eq!(
+            v.package_path(),
+            "projects/p/locations/europe/repositories/r/packages/api"
+        );
+        let tag: ArtifactTag = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/r/packages/api/tags/v1",
+            "version": "projects/p/locations/europe/repositories/r/packages/api/versions/sha256:91ab5b8d"
+        }))
+        .unwrap();
+        assert!(tag.version.ends_with("sha256:91ab5b8d"));
+    }
+}
