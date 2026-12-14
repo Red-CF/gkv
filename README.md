@@ -7,8 +7,10 @@ while you navigate. It never modifies the kubeconfig, the active context,
 cluster resources or the local credentials.
 
 Under development. Implemented so far: the M0 command contract with
-fixtures (`docs/COMMANDS.md`) and the M1 terminal shell with static
-sample data. The data sources are not wired yet.
+fixtures (`docs/COMMANDS.md`), the M1 terminal shell with static sample
+data, and the M2 process runner plus the gcloud and kubectl sources
+with parsers and fake-binary tests. The TUI does not call those sources
+yet: the connection arrives with M3.
 
 ## Why
 
@@ -75,8 +77,8 @@ crashes.
 
 Status of the milestone plan (M0 contract, M1 shell, M2 processes and
 parsers, M3 navigable route, M4 tree and events, M5 Artifact Registry
-versions, M6 packaging, M7 real validation): M0 and M1 done, M2 next.
-Real-cluster validation is pending because the GKE control planes
+versions, M6 packaging, M7 real validation): M0, M1 and M2 done, M3
+next. Real-cluster validation is pending because the GKE control planes
 observed in the local kubeconfig were unreachable during the M0 session.
 
 Crates.io publication is planned but not done. The crate name and the

@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# superseded runs on the same ref (force-push, rebase) are wasteful: cancel
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # dependency CVE gate: Cargo.lock against the RustSec advisory DB.
+  # deny-warnings=false so unmaintained-dep notices don't turn CI red;
+  # only real vulnerabilities fail the check
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          deny-warnings: false
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo fmt --all --check
+
+  coverage:
+    # coverage lives on its own named check. Linux is covered here instead
+    # of `test` — test keeps macos only, matching the supported platforms
+    # (macOS and Linux).
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov
+          cargo llvm-cov --workspace --lcov --output-path lcov.info
+      - name: update gh-pages badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PCT=$(awk -F: '/^LF:/{lf+=$2}/^LH:/{lh+=$2}END{printf "%.0f", 100*lh/(lf?lf:1)}' lcov.info)
+          COLOR=$([ "$PCT" -ge 90 ] && echo 44cc11 || ([ "$PCT" -ge 75 ] && echo 97ca00 || echo dfb317))
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="108" height="20"><rect width="108" height="20" rx="3" fill="#%s"/><text x="54" y="14" font-size="11" font-family="Verdana,sans-serif" fill="#fff" text-anchor="middle">coverage %s%%</text></svg>\n' "$COLOR" "$PCT" > coverage.svg
+          URL="https://x-access-token:${GH_TOKEN}@github.com/Red-CF/gkv.git"
+          git clone -q --depth=1 --branch=gh-pages "$URL" ghp \
+            || { mkdir ghp && git -C ghp init -q -b gh-pages && git -C ghp remote add origin "$URL"; }
+          mv coverage.svg ghp/coverage.svg
+          git -C ghp -c user.name="Red-CF" -c user.email=crojasfer31@gmail.com add coverage.svg
+          git -C ghp -c user.name="Red-CF" -c user.email=crojasfer31@gmail.com commit -q -m "coverage badge: $PCT%" --allow-empty
+          git -C ghp push -q origin gh-pages
+
+  test:
+    # Linux is exercised inside the `coverage` job (instrumented); the
+    # macOS runner handles arm64 natively.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  build:
+    # release build is what users will install with cargo install; gkv
+    # targets macOS and Linux only. No binary artifacts are attached yet:
+    # publication arrives with the crates.io release, separately approved.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+
+  version:
+    # the merge gate: a PR that changes shippable code must bump the gkv
+    # version in Cargo.toml above what crates.io has, or the merge button
+    # stays locked. Infra PRs (workflow, docs, tests) are excluded. While
+    # gkv is unpublished the gate passes trivially; it matters as soon as
+    # the first version ships.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: does this PR touch shippable code?
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename') \
+            || { echo "::error::could not list PR files — skipping the gate this way would be fail-open; retry the check"; exit 1; }
+          if echo "$FILES" | grep -qE '^(src/|tests/|Cargo\.(toml|lock)$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.scope.outputs.code == 'true'
+        name: version must be new to crates.io
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          PUBLISHED=""
+          for i in 1 2 3; do
+            PUBLISHED=$(curl -sfL -A "gkv-ci" "https://crates.io/api/v1/crates/gkv/versions" | jq -r --arg v "$V" '[.versions[].num | select(. == $v)] | length' 2>/dev/null) || true
+            [ -n "$PUBLISHED" ] && break
+            sleep 3
+          done
+          [ -n "$PUBLISHED" ] || { echo "::error::registry query failed after 3 tries — retry the check"; exit 1; }
+          if [ "$PUBLISHED" != "0" ]; then
+            echo "::error::gkv $V is already on crates.io — bump version in Cargo.toml before merging"
+            exit 1
+          fi
+
+  # release/publish job intentionally absent: crates.io publication needs
+  # an explicit go and a CARGO_REGISTRY_TOKEN secret, plus license files.
+  # It will be copied from the baztet release job when publication is
+  # approved.
