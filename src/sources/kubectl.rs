@@ -2,12 +2,15 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::model::ResourceView;
+
 use super::process;
 use super::SourceError;
 
 /// Adaptador de kubectl. Solo lectura: nunca `use-context`,
-/// `set-context` ni `get-credentials`. M2 carga la lista de contextos;
-/// los recursos del clúster se consultan a partir de M3.
+/// `set-context` ni `get-credentials`. Los métodos son bloqueantes a
+/// propósito: solo el hilo del loader los llama, y ahí bloquear es el
+/// comportamiento deseado (gcloud secuencial, un comando a la vez).
 pub struct Kubectl {
     pub bin: String,
     pub timeout: Duration,
@@ -21,33 +24,9 @@ impl Kubectl {
         Ok(Self { bin, timeout })
     }
 
-    async fn capture(
-        &self,
-        args: &[String],
-        source: &'static str,
-    ) -> Result<process::Output, SourceError> {
-        // La lista de contextos es texto corto; el runner añade límites
-        // y timeout iguales que para gcloud: un solo camino de ejecución.
-        let mut cmd = Command::new(self.bin.clone());
-        cmd.args(args.iter().cloned());
-        process::run(&mut cmd, self.timeout)
-            .await
-            .map_err(|e| SourceError::from_process(source, e))
-    }
-
-    pub async fn current_context(&self) -> Result<String, SourceError> {
-        let out = self
-            .capture(
-                &["config".to_string(), "current-context".to_string()],
-                "kubectl context",
-            )
-            .await?;
-        Ok(out.stdout.trim().to_string())
-    }
-
     pub async fn contexts(&self) -> Result<Vec<String>, SourceError> {
         let out = self
-            .capture(
+            .run(
                 &[
                     "config".to_string(),
                     "get-contexts".to_string(),
@@ -65,4 +44,129 @@ impl Kubectl {
             .map(String::from)
             .collect())
     }
+
+    pub async fn current_context(&self) -> Result<String, SourceError> {
+        let out = self
+            .run(
+                &["config".to_string(), "current-context".to_string()],
+                "kubectl context",
+            )
+            .await?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    pub async fn namespaces(&self, context: &str) -> Result<Vec<String>, SourceError> {
+        let stdout = self
+            .get(
+                &["namespaces"],
+                &["-o", "json"],
+                context,
+                "kubectl namespaces",
+            )
+            .await?;
+        names(&stdout).ok_or(SourceError::NotJson {
+            source: "kubectl namespaces",
+        })
+    }
+
+    pub async fn resources(&self, context: &str) -> Result<Vec<ResourceView>, SourceError> {
+        let stdout = self
+            .get(
+                &["deployments,replicasets,pods,services,ingresses,hpas"],
+                &["--all-namespaces", "-o", "json"],
+                context,
+                "kubectl workloads",
+            )
+            .await?;
+        parse_kinds(
+            &stdout,
+            &[
+                "Deployment",
+                "ReplicaSet",
+                "Pod",
+                "Service",
+                "Ingress",
+                "HorizontalPodAutoscaler",
+            ],
+        )
+        .ok_or(SourceError::NotJson {
+            source: "kubectl workloads",
+        })
+    }
+
+    pub async fn nodes(&self, context: &str) -> Result<Vec<ResourceView>, SourceError> {
+        let stdout = self
+            .get(&["nodes"], &["-o", "json"], context, "kubectl nodes")
+            .await?;
+        parse_kinds(&stdout, &["Node"]).ok_or(SourceError::NotJson {
+            source: "kubectl nodes",
+        })
+    }
+
+    async fn get(
+        &self,
+        kinds: &[&str],
+        base_flags: &[&str],
+        context: &str,
+        source: &'static str,
+    ) -> Result<String, SourceError> {
+        let mut args = vec![
+            "--context".to_string(),
+            context.to_string(),
+            "get".to_string(),
+        ];
+        args.extend(kinds.iter().map(|s| s.to_string()));
+        args.extend(base_flags.iter().map(|s| s.to_string()));
+        Ok(self.run(&args, source).await?.stdout)
+    }
+
+    async fn run(
+        &self,
+        args: &[String],
+        source: &'static str,
+    ) -> Result<process::Output, SourceError> {
+        let mut cmd = Command::new(self.bin.clone());
+        cmd.args(args.to_vec());
+        process::run(&mut cmd, self.timeout)
+            .await
+            .map_err(|e| SourceError::from_process(source, e))
+    }
+}
+
+/// Envoltura `List` de kubectl: los items o None si la salida no es JSON
+/// o no traiga `items`.
+fn json_items(stdout: &str) -> Option<Vec<serde_json::Value>> {
+    let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    value.get("items")?.as_array().cloned()
+}
+
+fn names(stdout: &str) -> Option<Vec<String>> {
+    Some(
+        json_items(stdout)?
+            .into_iter()
+            .filter_map(|item| {
+                item.get("metadata")?
+                    .get("name")?
+                    .as_str()
+                    .map(String::from)
+            })
+            .collect(),
+    )
+}
+
+fn parse_kinds(stdout: &str, kinds: &[&str]) -> Option<Vec<ResourceView>> {
+    // La comparación va contra el kind crudo del JSON: la vista puede
+    // abreviar ("HorizontalPodAutoscaler" -> "HPA").
+    Some(
+        json_items(stdout)?
+            .into_iter()
+            .filter_map(|item| {
+                let raw_kind = item.get("kind")?.as_str()?;
+                if !kinds.contains(&raw_kind) {
+                    return None;
+                }
+                ResourceView::from_value(&item)
+            })
+            .collect(),
+    )
 }

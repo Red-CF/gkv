@@ -6,8 +6,10 @@ use tokio::process::Command;
 use super::process;
 use super::SourceError;
 
-/// Adaptador de gcloud. Secuencial por contrato: la ejecución paralela de
-/// comandos gcloud no está soportada por su documentación de scripting.
+/// Adaptador de gcloud. Secuencial y bloqueante por contrato: la
+/// documentación de scripting no soporta ejecución paralela, y el
+/// único llamante es el hilo del loader, que procesa una petición
+/// cada vez.
 pub struct Gcloud {
     pub bin: String,
     pub timeout: Duration,
@@ -21,13 +23,36 @@ impl Gcloud {
         Ok(Self { bin, timeout })
     }
 
-    async fn json(&self, args: &[String], source: &'static str) -> Result<String, SourceError> {
+    async fn run(
+        &self,
+        args: &[String],
+        source: &'static str,
+    ) -> Result<process::Output, SourceError> {
         let mut cmd = Command::new(self.bin.clone());
-        cmd.args(args.iter().cloned());
-        let out = process::run(&mut cmd, self.timeout)
+        cmd.args(args.to_vec());
+        process::run(&mut cmd, self.timeout)
             .await
-            .map_err(|e| SourceError::from_process(source, e))?;
-        Ok(out.stdout)
+            .map_err(|e| SourceError::from_process(source, e))
+    }
+
+    async fn json(&self, args: &[String], source: &'static str) -> Result<String, SourceError> {
+        Ok(self.run(args, source).await?.stdout)
+    }
+
+    /// Proyecto activo de la sesión de gcloud, para precargar la
+    /// sugerencia del picker. La cadena vacía significa sin configurar.
+    pub async fn active_project(&self) -> Result<String, SourceError> {
+        let out = self
+            .run(
+                &[
+                    "config".to_string(),
+                    "get-value".to_string(),
+                    "project".to_string(),
+                ],
+                "gcloud config",
+            )
+            .await?;
+        Ok(out.stdout.trim().to_string())
     }
 
     pub async fn projects(&self) -> Result<Vec<Project>, SourceError> {
@@ -47,6 +72,28 @@ impl Gcloud {
         })
     }
 
+    /// Lista parcial con `--limit`: la interfaz lo marca como tal.
+    pub async fn projects_limited(&self, limit: &str) -> Result<(Vec<Project>, bool), SourceError> {
+        let stdout = self
+            .json(
+                &[
+                    "projects".to_string(),
+                    "list".to_string(),
+                    "--quiet".to_string(),
+                    format!("--limit={}", limit),
+                    "--format=json".to_string(),
+                ],
+                "gcloud projects",
+            )
+            .await?;
+        let projects: Vec<Project> =
+            serde_json::from_str(&stdout).map_err(|_| SourceError::NotJson {
+                source: "gcloud projects",
+            })?;
+        let partial = projects.len() >= limit.parse().unwrap_or(usize::MAX);
+        Ok((projects, partial))
+    }
+
     pub async fn clusters(&self, project_id: &str) -> Result<Vec<GkeCluster>, SourceError> {
         let stdout = self
             .json(
@@ -64,6 +111,16 @@ impl Gcloud {
         serde_json::from_str(&stdout).map_err(|_| SourceError::NotJson {
             source: "gcloud clusters",
         })
+    }
+}
+
+impl GkeCluster {
+    pub fn location_or_zone(&self) -> &str {
+        if self.location.is_empty() {
+            &self.zone
+        } else {
+            &self.location
+        }
     }
 }
 

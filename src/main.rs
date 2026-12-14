@@ -29,8 +29,8 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    Args::parse();
-    run_tui()?;
+    let args = Args::parse();
+    run_tui(&args)?;
     Ok(())
 }
 
@@ -46,7 +46,7 @@ fn leave_raw() -> io::Result<()> {
     Ok(())
 }
 
-fn run_tui() -> anyhow::Result<()> {
+fn run_tui(args: &Args) -> anyhow::Result<()> {
     enter_raw()?;
 
     // Todos los caminos de salida (q, Ctrl-C, error, panic) terminan aquí
@@ -57,17 +57,18 @@ fn run_tui() -> anyhow::Result<()> {
         default_panic(info);
     }));
 
-    let result = run_loop();
+    let result = run_loop(args);
 
     leave_raw()?;
     result
 }
 
-fn run_loop() -> anyhow::Result<()> {
+fn run_loop(args: &Args) -> anyhow::Result<()> {
     let mut terminal: Terminal<CrosstermBackend<Stdout>> =
         Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.hide_cursor()?;
-    let mut app = App::new();
+    let mut loader = gkv::loader::Loader::start(Duration::from_secs(args.timeout));
+    let mut app = App::new(loader.tx.clone());
 
     // Sonda de prueba para el camino de restauración tras panic (M1).
     if std::env::var_os("GKV_PANIC_PROBE").is_some() {
@@ -75,11 +76,12 @@ fn run_loop() -> anyhow::Result<()> {
     }
 
     loop {
-        app.update_rows(ui::visible_rows(app.filter.as_deref()));
-        terminal.draw(|frame| ui::draw(frame, &app))?;
+        // Respuestas del worker: drenar sin bloquear el teclado.
+        while let Ok(msg) = loader.rx.try_recv() {
+            app.handle_msg(msg);
+        }
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
 
-        // Sin fuente de datos todavía (M2): 100 ms de tick bastan para
-        // redibujar en resize y en cambio de estado.
         if poll(Duration::from_millis(100))? {
             let event = read()?;
             if let Event::Key(key) = event {

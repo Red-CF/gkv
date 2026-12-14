@@ -58,8 +58,9 @@ source process, default 30).
 
 ## Limits
 
-- Milestone 1 renders static sample data. Nothing is loaded from gcloud
-  or kubectl yet.
+- The M1/M2 demo snapshot published to crates.io still shows sample
+  data; the current code loads projects, contexts, namespaces and
+  workloads from the real CLIs.
 - gkv executes read commands only. It never runs `apply`, `edit`,
   `patch`, `delete`, `scale`, `rollout`, `exec`, `port-forward`,
   `get-credentials`, `use-context` or `set-context`. It never reads

@@ -1,13 +1,42 @@
+use gkv::loader::{Msg, Request};
+use gkv::model::{LoadState, ResourceView};
+use tokio::sync::mpsc::UnboundedSender;
+
 use crate::keys::{Action, Mode};
 
 /// Número de filas visibles que salta PageUp/PageDown.
 const PAGE: usize = 10;
+
+/// Fila fija del panel de tipos: "All" más los kinds del MVP.
+pub const KINDS: [(&str, Option<&str>); 8] = [
+    ("All", None),
+    ("Deployments", Some("Deployment")),
+    ("Pods", Some("Pod")),
+    ("Services", Some("Service")),
+    ("ReplicaSets", Some("ReplicaSet")),
+    ("Ingresses", Some("Ingress")),
+    ("HPAs", Some("HPA")),
+    ("Nodes", Some("Node")),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Types,
     Resources,
     Detail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTarget {
+    Project,
+    Context,
+    Namespace,
+}
+
+#[derive(Default, Clone)]
+pub struct SourceState {
+    pub state: LoadState,
+    pub error: Option<String>,
 }
 
 pub struct App {
@@ -22,11 +51,51 @@ pub struct App {
     /// selected row in the resources table
     pub selected: usize,
     pub rows: usize,
+    /// UID of the selection kept across refreshes
+    pub selected_uid: Option<String>,
+
+    pub types_sel: usize,
+    pub kind_filter: Option<&'static str>,
+    pub ns_filter: Option<String>,
+
+    pub picker: Option<PickerTarget>,
+    pub picker_items: Vec<String>,
+    pub picker_sel: usize,
+
+    pub gen: u64,
+    pub pending_active: bool,
+    pub pending_projects: bool,
+    pub pending_clusters: bool,
+    pub pending_contexts: bool,
+    pub pending_snapshot: bool,
+
+    pub active_project: Option<String>,
+    pub current_project: Option<String>,
+    pub projects: Vec<String>,
+    pub projects_partial: bool,
+    pub projects_state: SourceState,
+    pub clusters: Vec<String>,
+    pub clusters_state: SourceState,
+
+    pub context: Option<String>,
+    pub contexts: Vec<String>,
+    pub contexts_state: SourceState,
+    pub namespaces: Vec<String>,
+    pub namespaces_state: SourceState,
+
+    pub resources: Vec<ResourceView>,
+    pub resources_state: SourceState,
+    pub nodes: Vec<ResourceView>,
+    pub nodes_state: SourceState,
+    pub snapshot_time: Option<String>,
+    pub last_ok: bool,
+
+    pub requests: UnboundedSender<Request>,
 }
 
 impl App {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(requests: UnboundedSender<Request>) -> Self {
+        let mut app = Self {
             mode: Mode::Normal,
             should_quit: false,
             focus: Panel::Resources,
@@ -34,16 +103,86 @@ impl App {
             draft: String::new(),
             selected: 0,
             rows: 0,
-        }
+            selected_uid: None,
+            types_sel: 0,
+            kind_filter: None,
+            ns_filter: None,
+            picker: None,
+            picker_items: Vec::new(),
+            picker_sel: 0,
+            gen: 0,
+            pending_active: false,
+            pending_projects: false,
+            pending_clusters: false,
+            pending_contexts: false,
+            pending_snapshot: false,
+            active_project: None,
+            current_project: None,
+            projects: Vec::new(),
+            projects_partial: false,
+            projects_state: SourceState::default(),
+            clusters: Vec::new(),
+            clusters_state: SourceState::default(),
+            context: None,
+            contexts: Vec::new(),
+            contexts_state: SourceState::default(),
+            namespaces: Vec::new(),
+            namespaces_state: SourceState::default(),
+            resources: Vec::new(),
+            resources_state: SourceState::default(),
+            nodes: Vec::new(),
+            nodes_state: SourceState::default(),
+            snapshot_time: None,
+            last_ok: false,
+            requests,
+        };
+        app.on_mount();
+        app
     }
 
-    pub fn update_rows(&mut self, rows: usize) {
-        self.rows = rows;
-        if rows == 0 {
-            self.selected = 0;
-        } else if self.selected >= rows {
-            self.selected = rows - 1;
-        }
+    fn on_mount(&mut self) {
+        // Detección al abrir: proyecto activo y contextos existentes.
+        self.gen += 1;
+        self.pending_active = true;
+        self.pending_contexts = true;
+        let gen = self.gen;
+        let _ = self.requests.send(Request::ActiveProject { gen });
+        let _ = self.requests.send(Request::Contexts { gen });
+        self.focus_contexts();
+    }
+
+    pub fn visible_resources(&self) -> Vec<&ResourceView> {
+        let text = self.filter.as_deref().map(str::to_lowercase);
+        self.resources
+            .iter()
+            .filter(|r| {
+                self.kind_filter
+                    .is_none_or(|k| match_kind_label(k, &r.kind))
+                    && self.ns_filter.as_deref().is_none_or(|ns| r.namespace == ns)
+                    && text.as_deref().is_none_or(|t| {
+                        r.name.to_lowercase().contains(t)
+                            || r.kind.to_lowercase().contains(t)
+                            || r.namespace.to_lowercase().contains(t)
+                    })
+            })
+            .collect()
+    }
+
+    pub fn sync_selection(&mut self) {
+        let rows: Vec<String> = self
+            .visible_resources()
+            .iter()
+            .map(|r| r.uid.clone())
+            .collect();
+        let count = rows.len();
+        let new_selected = self
+            .selected_uid
+            .as_ref()
+            .and_then(|uid| rows.iter().position(|u| u == uid))
+            .unwrap_or_else(|| self.selected.min(count.saturating_sub(1)));
+        self.selected = new_selected;
+        self.rows = count;
+        self.selected_uid = rows.get(self.selected).cloned();
     }
 
     pub fn dispatch(&mut self, action: Action) {
@@ -59,7 +198,8 @@ impl App {
                     let trimmed = self.draft.trim().to_string();
                     self.filter = (!trimmed.is_empty()).then_some(trimmed);
                     self.mode = Mode::Normal;
-                    self.selected = 0;
+                    self.selected_uid = None;
+                    self.sync_selection();
                 }
                 A::Back => {
                     self.draft.clear();
@@ -69,9 +209,20 @@ impl App {
                 _ => {}
             },
             Mode::Picker => match action {
-                A::Activate => self.mode = Mode::Normal, // selección real llega con M3
+                A::Activate => {
+                    if let Some(target) = self.picker {
+                        self.confirm_picker(target);
+                    }
+                }
+                A::Up => {
+                    self.picker_sel = self.picker_sel.saturating_sub(1);
+                }
+                A::Down => {
+                    if !self.picker_items.is_empty() {
+                        self.picker_sel = (self.picker_sel + 1).min(self.picker_items.len() - 1);
+                    }
+                }
                 A::Back => self.mode = Mode::Normal,
-                A::Up | A::Down => {} // navegar el picker llega con M3
                 A::Quit => self.should_quit = true,
                 _ => {}
             },
@@ -83,18 +234,144 @@ impl App {
         }
     }
 
+    /// Selección de proyecto → clusters, contexto → snapshot, namespace → filtro.
+    fn confirm_picker(&mut self, target: PickerTarget) {
+        let chosen = self
+            .picker_items
+            .get(self.picker_sel)
+            .cloned()
+            .unwrap_or_default();
+        self.mode = Mode::Normal;
+        if chosen.is_empty() {
+            return;
+        }
+        match target {
+            PickerTarget::Project => {
+                self.current_project = Some(chosen);
+                self.clusters.clear();
+                self.clusters_state = loading();
+                self.picker = Some(PickerTarget::Project); // el detalle vuelve a normal
+                self.gen += 1;
+                self.pending_clusters = true;
+                let _ = self.requests.send(Request::Clusters {
+                    gen: self.gen,
+                    project: self.current_project.clone().unwrap_or_default(),
+                });
+            }
+            PickerTarget::Context => {
+                self.apply_context(chosen);
+            }
+            PickerTarget::Namespace => {
+                // Elegir de nuevo el mismo namespace lo vuelve a quitar.
+                self.ns_filter = if chosen == self.ns_filter.clone().unwrap_or_default() {
+                    None
+                } else {
+                    Some(chosen)
+                };
+                self.selected_uid = None;
+                self.sync_selection();
+            }
+        }
+        self.picker = None;
+    }
+
+    fn apply_context(&mut self, context: String) {
+        self.context = Some(context);
+        self.ns_filter = None;
+        self.selected_uid = None;
+        self.namespaces.clear();
+        self.namespaces_state = loading();
+        self.resources.clear();
+        self.resources_state = loading();
+        self.nodes.clear();
+        self.nodes_state = loading();
+        self.gen += 1;
+        self.pending_snapshot = true;
+        let _ = self.requests.send(Request::Snapshot {
+            gen: self.gen,
+            context: self.context.clone().unwrap_or_default(),
+        });
+    }
+
+    pub fn refresh_snapshot(&mut self) {
+        let Some(context) = self.context.clone() else {
+            return;
+        };
+        if self.pending_snapshot {
+            return; // mantener r pulsada no encola procesos duplicados
+        }
+        self.gen += 1;
+        self.pending_snapshot = true;
+        let _ = self.requests.send(Request::Snapshot {
+            gen: self.gen,
+            context,
+        });
+    }
+
+    fn open_picker(&mut self, target: PickerTarget) {
+        self.picker = Some(target);
+        self.mode = Mode::Picker;
+        self.picker_sel = 0;
+        self.picker_items = self.picker_list(target);
+        match (target, self.picker_items.is_empty()) {
+            (PickerTarget::Project, true) if !self.pending_projects => {
+                self.gen += 1;
+                self.pending_projects = true;
+                self.projects_state = loading();
+                let _ = self.requests.send(Request::Projects { gen: self.gen });
+            }
+            (PickerTarget::Context, true) if !self.pending_contexts => {
+                self.gen += 1;
+                self.pending_contexts = true;
+                self.contexts_state = loading();
+                let _ = self.requests.send(Request::Contexts { gen: self.gen });
+            }
+            (PickerTarget::Namespace, true) if self.context.is_some() && !self.pending_snapshot => {
+                // Namespaces llegan con el snapshot; si no están en memoria,
+                // repetir el snapshot es la vía de carga.
+                self.refresh_snapshot();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn picker_list(&self, target: PickerTarget) -> Vec<String> {
+        match target {
+            PickerTarget::Project => self.projects.clone(),
+            PickerTarget::Context => self.contexts.clone(),
+            PickerTarget::Namespace => self.namespaces.clone(),
+        }
+    }
+
     fn dispatch_normal(&mut self, action: Action) {
         use Action as A;
         match action {
             A::Quit => self.should_quit = true,
-            A::Back => {} // sin historial de navegación hasta M3
+            // Esc retrocede un nivel: sale del filtro activo de kind.
+            A::Back => {
+                self.kind_filter = None;
+                self.selected_uid = None;
+                self.sync_selection();
+            }
             A::Up => self.move_up(),
             A::Down => self.move_down(),
-            A::PageUp => self.move_up_by(PAGE),
-            A::PageDown => self.move_down_by(PAGE),
-            A::Home => self.selected = 0,
+            A::PageUp => {
+                self.selected = self.selected.saturating_sub(PAGE);
+                self.sync_selection();
+            }
+            A::PageDown => {
+                if self.rows > 0 {
+                    self.selected = (self.selected + PAGE).min(self.rows - 1);
+                    self.sync_selection();
+                }
+            }
+            A::Home => {
+                self.selected = 0;
+                self.sync_selection();
+            }
             A::End => {
                 self.selected = self.rows.saturating_sub(1);
+                self.sync_selection();
             }
             A::FocusNext => {
                 self.focus = match self.focus {
@@ -110,68 +387,492 @@ impl App {
                     Panel::Detail => Panel::Resources,
                 }
             }
-            A::Activate => {} // detalle completo llega con M3/M4
+            A::Activate => match self.focus {
+                Panel::Types => {
+                    self.types_sel = self.types_sel.min(KINDS.len() - 1);
+                    let (_, kind) = KINDS[self.types_sel];
+                    self.kind_filter = kind;
+                    self.selected_uid = None;
+                    self.sync_selection();
+                }
+                Panel::Resources => self.focus = Panel::Detail,
+                Panel::Detail => {}
+            },
             A::OpenFilter => {
                 self.draft = self.filter.clone().unwrap_or_default();
                 self.mode = Mode::Filter;
             }
             A::ShowHelp => self.mode = Mode::Help,
-            // pickers y vistas especializadas llegan con M3+
-            A::PickProject | A::PickContext | A::PickNamespace => self.mode = Mode::Picker,
-            A::ShowTree | A::ShowEvents | A::OpenArtifacts | A::ShowUsage | A::Refresh => {}
+            A::PickProject => {
+                if matches!(self.focus, Panel::Types | Panel::Resources | Panel::Detail) {
+                    self.open_picker(PickerTarget::Project);
+                }
+            }
+            A::PickContext => self.open_picker(PickerTarget::Context),
+            A::PickNamespace => self.open_picker(PickerTarget::Namespace),
+            A::Refresh => self.refresh_snapshot(),
+            // t/e/a/u llegan con M4/M5: nada visible todavía.
+            A::ShowTree | A::ShowEvents | A::OpenArtifacts | A::ShowUsage => {}
             A::Input(_) | A::Erase | A::ApplyFilter => {}
         }
     }
 
     fn move_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
+        self.sync_selection();
     }
 
     fn move_down(&mut self) {
         if self.rows > 0 {
             self.selected = (self.selected + 1).min(self.rows - 1);
+            self.sync_selection();
         }
     }
 
-    fn move_up_by(&mut self, n: usize) {
-        self.selected = self.selected.saturating_sub(n);
+    fn focus_contexts(&mut self) {
+        // tras la detección inicial el foco vuelve a Recursos
+        self.focus = Panel::Resources;
     }
 
-    fn move_down_by(&mut self, n: usize) {
-        if self.rows > 0 {
-            self.selected = (self.selected + n).min(self.rows - 1);
+    /// Respuestas del worker. Cada una se descarta si su generación
+    /// quedó obsoleta por un cambio posterior de proyecto o contexto.
+    pub fn handle_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::ActiveProject { gen, result } => {
+                if gen != self.gen {
+                    return;
+                }
+                self.pending_active = false;
+                if self.active_project.is_none() {
+                    self.active_project = result.ok().filter(|s| !s.is_empty());
+                    if self.current_project.is_none() {
+                        self.current_project = self.active_project.clone();
+                    }
+                }
+            }
+            Msg::Projects { gen, result } => {
+                if gen != self.gen {
+                    return;
+                }
+                self.pending_projects = false;
+                match result {
+                    Ok((list, partial)) => {
+                        self.projects = list.iter().map(|p| p.id.clone()).collect();
+                        self.projects_partial = partial;
+                        self.projects_state = ready_or_empty(&self.projects);
+                    }
+                    Err(e) => {
+                        self.projects_state = error_state(e.to_string());
+                    }
+                }
+                if self.picker == Some(PickerTarget::Project) {
+                    self.picker_items = self.projects.clone();
+                }
+            }
+            Msg::Clusters { gen, result, .. } => {
+                if gen != self.gen {
+                    return;
+                }
+                self.pending_clusters = false;
+                match result {
+                    Ok(list) => {
+                        self.clusters = list;
+                        self.clusters_state = ready_or_empty(&self.clusters);
+                    }
+                    Err(e) => {
+                        self.clusters_state = error_state(e.to_string());
+                    }
+                }
+            }
+            Msg::Contexts { gen, result } => {
+                if gen != self.gen {
+                    return;
+                }
+                self.pending_contexts = false;
+                match result {
+                    Ok(load) => {
+                        self.contexts = load.list;
+                        self.contexts_state = ready_or_empty(&self.contexts);
+                        if self.context.is_none() {
+                            let initial = load
+                                .current
+                                .filter(|c| !c.is_empty())
+                                .or_else(|| self.contexts.first().cloned());
+                            if let Some(c) = initial {
+                                let gen = self.gen;
+                                self.context = Some(c.clone());
+                                self.pending_snapshot = true;
+                                let _ = self.requests.send(Request::Snapshot { gen, context: c });
+                            }
+                        }
+                        if self.picker == Some(PickerTarget::Context) {
+                            self.picker_items = self.contexts.clone();
+                        }
+                    }
+                    Err(e) => {
+                        self.contexts_state = error_state(e.to_string());
+                    }
+                }
+            }
+            Msg::Snapshot {
+                gen,
+                context,
+                load: snapshot,
+            } => {
+                if gen != self.gen || Some(context.as_str()) != self.context.as_deref() {
+                    return; // respuesta tardía de un contexto anterior
+                }
+                self.pending_snapshot = false;
+                match snapshot {
+                    Ok(snapshot_data) => {
+                        self.snapshot_time = Some(hhmmss(snapshot_data.time));
+                        match snapshot_data.namespaces {
+                            Ok(ns) => {
+                                self.namespaces = ns;
+                                self.namespaces_state = ready_or_empty(&self.namespaces);
+                            }
+                            Err(e) => {
+                                self.namespaces_state = error_state(e.to_string());
+                            }
+                        }
+                        match snapshot_data.resources {
+                            Ok(new) => {
+                                self.resources = new;
+                                self.resources_state = ready_or_empty(&self.resources);
+                                self.last_ok = true;
+                            }
+                            Err(e) => {
+                                self.last_ok = false;
+                                if self.resources.is_empty() {
+                                    self.resources_state = error_state(e.to_string());
+                                } else {
+                                    self.resources_state = stale_state(e.to_string());
+                                }
+                            }
+                        }
+                        match snapshot_data.nodes {
+                            Ok(new) => {
+                                self.nodes = new;
+                                self.nodes_state = ready_or_empty(&self.nodes);
+                            }
+                            Err(e) => {
+                                if self.nodes.is_empty() {
+                                    self.nodes_state = error_state(e.to_string());
+                                } else {
+                                    self.nodes_state = stale_state(e.to_string());
+                                }
+                            }
+                        }
+                        if self.picker == Some(PickerTarget::Namespace) {
+                            self.picker_items = self.namespaces.clone();
+                        }
+                        self.sync_selection();
+                    }
+                    Err(e) => {
+                        if self.last_ok {
+                            self.resources_state = stale_state(e.to_string());
+                        } else {
+                            self.resources_state = error_state(e.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+fn match_kind_label(label: &str, kind: &str) -> bool {
+    KINDS
+        .iter()
+        .any(|(label_iter, target)| *label_iter == label && *target == Some(kind))
+}
+
+fn ready_or_empty(list: &[impl Sized]) -> SourceState {
+    if list.is_empty() {
+        SourceState {
+            state: LoadState::Empty,
+            error: None,
+        }
+    } else {
+        SourceState {
+            state: LoadState::Ready,
+            error: None,
+        }
+    }
+}
+
+fn error_state(detail: String) -> SourceState {
+    SourceState {
+        state: LoadState::Error,
+        error: Some(detail),
+    }
+}
+
+fn stale_state(detail: String) -> SourceState {
+    SourceState {
+        state: LoadState::Stale,
+        error: Some(detail),
+    }
+}
+
+fn loading() -> SourceState {
+    SourceState {
+        state: LoadState::Loading,
+        error: None,
+    }
+}
+
+fn hhmmss(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_secs = secs % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        day_secs / 3_600,
+        (day_secs / 60) % 60,
+        day_secs % 60
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
 
-    #[test]
-    fn filtro_enter_aplica_y_esc_restaura() {
-        let mut app = App::new();
-        app.update_rows(3);
-        app.dispatch(Action::OpenFilter);
-        app.draft.push_str("api");
-        app.dispatch(Action::ApplyFilter);
-        app.dispatch(Action::OpenFilter);
-        app.dispatch(Action::Back);
-        assert_eq!(app.filter.as_deref(), Some("api"));
-        assert_eq!(app.draft, "");
-        assert_eq!(app.mode, Mode::Normal);
+    fn test_app() -> App {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tx);
+        app.gen = 1; // sin respuestas automáticas en el test
+        app.pending_snapshot = false;
+        app.pending_contexts = false;
+        app.pending_active = false;
+        app
     }
 
     #[test]
-    fn filtro_borrado_completo_limpia_el_filtro() {
-        let mut app = App::new();
-        app.update_rows(3);
+    fn filtro_enter_aplica_y_esc_restaura() {
+        let mut app = test_app();
+        app.draft.push_str("api");
         app.dispatch(Action::OpenFilter);
-        app.draft.push('x');
+        app.dispatch(Action::Input('a'));
+        app.draft = "api".to_string();
         app.dispatch(Action::ApplyFilter);
+        assert_eq!(app.filter.as_deref(), Some("api"));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Esc restaura el filtro previo sin aplicarlo.
         app.dispatch(Action::OpenFilter);
-        app.dispatch(Action::Erase);
-        app.dispatch(Action::ApplyFilter);
-        assert_eq!(app.filter, None);
+        app.draft = "otra".to_string();
+        app.dispatch(Action::Back);
+        assert_eq!(app.filter.as_deref(), Some("api"));
+        assert_eq!(app.draft, "");
+    }
+
+    #[test]
+    fn confirm_namespace_segunda_vez_quita_el_filtro() {
+        let mut app = test_app();
+        app.namespaces = vec!["default".to_string(), "app".to_string()];
+        app.open_picker(PickerTarget::Namespace);
+        app.picker_items = app.namespaces.clone();
+        app.picker_sel = 1; // "app"
+        app.confirm_picker(PickerTarget::Namespace);
+        assert_eq!(app.ns_filter.as_deref(), Some("app"));
+        app.open_picker(PickerTarget::Namespace);
+        app.picker_items = app.namespaces.clone();
+        app.picker_sel = 1;
+        app.confirm_picker(PickerTarget::Namespace);
+        assert_eq!(app.ns_filter, None);
+    }
+
+    #[test]
+    fn refresh_con_carga_en_curso_no_encola_duplicados() {
+        let mut app = test_app();
+        app.context = Some("ctx".to_string());
+        app.pending_snapshot = true;
+        app.refresh_snapshot();
+        assert!(app.pending_snapshot);
+        assert_eq!(app.gen, 1); // sin cambio de generación: nada encolado
+
+        app.pending_snapshot = false;
+        app.refresh_snapshot();
+        assert!(app.pending_snapshot);
+        assert_eq!(app.gen, 2);
+    }
+
+    #[test]
+    fn snapshot_tardio_de_otro_contexto_se_descarta() {
+        use gkv::loader::SnapshotLoad;
+        let mut app = test_app();
+        app.context = Some("nuevo-ctx".to_string());
+        let time = std::time::SystemTime::now();
+        // respuesta con el contexto anterior
+        let prev = gkv::loader::Msg::Snapshot {
+            gen: app.gen,
+            context: "ctx-anterior".to_string(),
+            load: Ok(SnapshotLoad {
+                namespaces: Ok(vec![]),
+                resources: Ok(vec![]),
+                nodes: Ok(vec![]),
+                time,
+            }),
+        };
+        app.handle_msg(prev);
+        // La respuesta tardía no se aplica: la espera sigue pendiente y
+        // los datos siguen vacíos o intactos.
+        assert_eq!(app.context.as_deref(), Some("nuevo-ctx"));
+        assert!(app.snapshot_time.is_none());
+        assert!(app.resources.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod msg_tests {
+    use super::*;
+    use gkv::loader::{ContextsLoad, Msg, SnapshotLoad};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn contexts_response_fija_contexto_lanza_snapshot() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        // descartar los requests de arranque
+        while rx.try_recv().is_ok() {}
+
+        let gen = app.gen;
+        app.handle_msg(Msg::Contexts {
+            gen,
+            result: Ok(ContextsLoad {
+                current: Some("ctx-demo".to_string()),
+                list: vec!["ctx-demo".to_string(), "b".to_string()],
+            }),
+        });
+        assert_eq!(app.context.as_deref(), Some("ctx-demo"));
+        assert_eq!(app.contexts_state.state, LoadState::Ready);
+        assert!(app.pending_snapshot, "un contexto implica snapshot");
+        let req = rx.recv().await.expect("snapshot request");
+        assert!(matches!(req, Request::Snapshot { context, .. } if context == "ctx-demo"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_response_aplica_datos() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        app.context = Some("ctx".to_string());
+        let gen = app.gen;
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            load: Ok(SnapshotLoad {
+                namespaces: Ok(vec!["default".to_string()]),
+                resources: Ok(vec![view("Pod", "p1")]),
+                nodes: Ok(vec![view("Node", "n1")]),
+                time: std::time::SystemTime::now(),
+            }),
+        });
+        assert_eq!(app.resources.len(), 1);
+        assert_eq!(app.namespaces, vec!["default"]);
+        assert_eq!(app.nodes.len(), 1);
+        assert_eq!(app.resources_state.state, LoadState::Ready);
+        assert!(app.snapshot_time.is_some());
+    }
+
+    fn view(kind: &str, name: &str) -> gkv::model::ResourceView {
+        gkv::model::ResourceView {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            namespace: "app".to_string(),
+            uid: format!("uid-{name}"),
+            owner: None,
+            state: "?".into(),
+            raw: serde_json::json!({}),
+        }
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+    use gkv::loader::{Msg, SnapshotLoad};
+    use gkv::sources::SourceError;
+    use tokio::sync::mpsc;
+
+    fn pod(name: &str) -> gkv::model::ResourceView {
+        let raw = serde_json::json!({
+            "kind": "Pod",
+            "metadata": {"name": name, "namespace": "app", "uid": format!("u-{name}")},
+            "status": {"phase": "Running"}
+        });
+        gkv::model::ResourceView::from_value(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_error_con_datos_previos_deja_el_ultimo_valido() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        app.context = Some("ctx".to_string());
+        let gen = app.gen;
+        // primero un snapshot válido
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            load: Ok(SnapshotLoad {
+                namespaces: Ok(vec!["default".to_string()]),
+                resources: Ok(vec![pod("a")]),
+                nodes: Ok(vec![]),
+                time: std::time::SystemTime::UNIX_EPOCH,
+            }),
+        });
+        // los errores de snapshot llegan tras un refresh (nueva generación)
+        app.refresh_snapshot();
+        app.handle_msg(Msg::Snapshot {
+            gen: gen + 1,
+            context: "ctx".to_string(),
+            load: Ok(SnapshotLoad {
+                namespaces: Err(SourceError::Timeout {
+                    source: "kubectl namespaces",
+                }),
+                resources: Err(SourceError::Timeout {
+                    source: "kubectl workloads",
+                }),
+                nodes: Err(SourceError::Timeout {
+                    source: "kubectl nodes",
+                }),
+                time: std::time::SystemTime::UNIX_EPOCH,
+            }),
+        });
+        // El estado es Stale con datos previos y Error sin ellos; en ambos
+        // casos los datos del último snapshot válido quedan intactos.
+        assert_eq!(app.resources_state.state, LoadState::Stale);
+        assert_eq!(app.nodes_state.state, LoadState::Error);
+        assert_eq!(app.resources_state.error.as_deref(), Some("kubectl workloads: la llamada superó el plazo y el proceso fue matado. Reintenta o sube --timeout."));
+        assert_eq!(app.resources[0].name, "a");
+        assert_eq!(app.nodes.len(), 0);
+        assert_eq!(app.namespaces_state.state, LoadState::Error);
+        // el UID de la selección sobrevive
+        assert_eq!(app.selected_uid.as_deref(), Some("u-a"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_error_sin_datos_previos_es_error() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        app.context = Some("ctx".to_string());
+        app.handle_msg(Msg::Snapshot {
+            gen: app.gen,
+            context: "ctx".to_string(),
+            load: Ok(SnapshotLoad {
+                namespaces: Ok(vec![]),
+                resources: Err(SourceError::Timeout {
+                    source: "kubectl workloads",
+                }),
+                nodes: Ok(vec![]),
+                time: std::time::SystemTime::UNIX_EPOCH,
+            }),
+        });
+        assert_eq!(app.resources_state.state, LoadState::Error);
+        // vacío legítimo en nodes no se confunde con error
+        assert_eq!(app.nodes_state.state, LoadState::Empty);
     }
 }

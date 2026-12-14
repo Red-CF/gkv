@@ -83,6 +83,8 @@ unreachable control plane does not freeze the TUI.
 
 ## Fixtures
 
+(M2-M3)
+
 `tests/fixtures/*.json` are sanitized and synthetic. No real project
 IDs, cluster names, hosts, certificates or tokens. Where this document
 says VALIDATED, the fixture keys mirror the real response envelope;
