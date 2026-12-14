@@ -14,8 +14,11 @@ cluster resources or the local credentials.
 Under development. The current code implements the milestone plan
 through M4: the command contract with fixtures (`docs/COMMANDS.md`),
 the terminal shell, the process runner with gcloud and kubectl
-sources, the navigable route with pickers and refresh, and the
-relation tree with per-object events. See Status for the full list.
+sources, the navigable route with pickers and refresh, the relation tree with
+per-object events, and the Artifact Registry versions screen
+(repositories, packages and versions loaded on demand, tags joined by
+the API version reference, and the Pod-to-digest evidence labels).
+See Status for the full list.
 
 ## Why
 
@@ -27,12 +30,19 @@ Google Cloud and Kubernetes answers that question faster.
 
 ## Prerequisites
 
-- `gcloud` installed and authenticated, with at least read access to the
-  projects involved.
-- `kubectl` installed, with at least one GKE context already prepared.
-  gkv does not run `get-credentials`, `use-context` or `set-context`.
-  Prepare contexts outside of gkv.
+- `gcloud` installed and authenticated (gkv calls `projects list`,
+  `container clusters list` and the `artifacts` commands). At least
+  read access to the projects involved.
+- `kubectl` installed, with at least one GKE context already prepared
+  (gkv calls `config get-contexts`, `get <resources>` and
+  `get events`). gkv does not run `get-credentials`, `use-context` or
+  `set-context`: prepare the contexts outside of gkv, with kubectl's
+  own flow, before starting.
 - macOS or Linux.
+
+When a source fails, the footer names it and proposes an action:
+install the missing binary, review the IAM role behind a 403, or
+retry with a longer `--timeout`.
 
 ## Run
 
@@ -59,7 +69,15 @@ gkv --project my-project     # explicit Google Cloud project
 gkv --context gke_x_y_z      # explicit kubectl context
 gkv --namespace production   # start filtered to one namespace
 gkv --timeout 10             # seconds per source process (default 30)
+gkv --refresh 30             # auto-refresh every 30 s; 0 disables it
 ```
+
+Inside the app, `a` opens the Artifact Registry screen: repositories
+of the active gcloud project, then packages of the selected Docker
+repository, then versions with their tags and the number of observed
+Pods. `u` lists the evidence for the selected version (`DIGEST MATCH`
+when the runtime's imageID carries the digest). Repositories that are
+not Docker standard are listed with their mode and cannot be opened.
 
 The flags only choose what gkv reads inside its own invocation. They
 never run `use-context` or any other kubeconfig mutation.

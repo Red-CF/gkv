@@ -26,6 +26,10 @@ struct Args {
     /// Seconds per source process before the child is killed.
     #[arg(long, default_value_t = 30)]
     timeout: u64,
+    /// Seconds between automatic snapshot refreshes. 0 disables
+    /// them (the default): the refresh stays manual with r.
+    #[arg(long, default_value_t = 0)]
+    refresh: u64,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -75,12 +79,22 @@ fn run_loop(args: &Args) -> anyhow::Result<()> {
         panic!("probe: M1 panic-restore check");
     }
 
+    // Refresco periódico opcional. El guard de pending_snapshot evita
+    // procesos duplicados aunque el intervalo sea más corto que la carga.
+    let refresh = Duration::from_secs(args.refresh);
+    let mut last_refresh = std::time::Instant::now();
+
     loop {
         // Respuestas del worker: drenar sin bloquear el teclado.
         while let Ok(msg) = loader.rx.try_recv() {
             app.handle_msg(msg);
         }
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
+
+        if refresh.as_secs() > 0 && last_refresh.elapsed() >= refresh && !app.pending_snapshot {
+            last_refresh = std::time::Instant::now();
+            app.refresh_snapshot();
+        }
 
         if poll(Duration::from_millis(100))? {
             let event = read()?;

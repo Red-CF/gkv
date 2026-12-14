@@ -190,3 +190,241 @@ mod tests {
         assert_eq!(cluster.status, "");
     }
 }
+
+impl Gcloud {
+    /// Repositorios del proyecto, con `--location=all`.
+    pub async fn artifact_repositories(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<ArtifactRepository>, SourceError> {
+        let stdout = self
+            .json(
+                &[
+                    "artifacts".to_string(),
+                    "repositories".to_string(),
+                    "list".to_string(),
+                    format!("--project={}", project_id),
+                    "--location=all".to_string(),
+                    "--format=json".to_string(),
+                ],
+                "gcloud repositories",
+            )
+            .await?;
+        serde_json::from_str(&stdout).map_err(|_| SourceError::NotJson {
+            source: "gcloud repositories",
+        })
+    }
+
+    /// Packages de un repositorio Docker. Solo se abre bajo selección.
+    pub async fn artifact_packages(
+        &self,
+        project_id: &str,
+        location: &str,
+        repository: &str,
+    ) -> Result<Vec<ArtifactPackage>, SourceError> {
+        let stdout = self
+            .json(
+                &[
+                    "artifacts".to_string(),
+                    "packages".to_string(),
+                    "list".to_string(),
+                    format!("--project={}", project_id),
+                    format!("--location={}", location),
+                    format!("--repository={}", repository),
+                    "--format=json".to_string(),
+                ],
+                "gcloud packages",
+            )
+            .await?;
+        serde_json::from_str(&stdout).map_err(|_| SourceError::NotJson {
+            source: "gcloud packages",
+        })
+    }
+
+    /// Versiones y tags de un package, en dos lecturas secuenciales. Las
+    /// horas de cada fuente se comunican por separado: no forman una
+    /// transacción.
+    pub async fn artifact_versions_and_tags(
+        &self,
+        project_id: &str,
+        location: &str,
+        repository: &str,
+        package: &str,
+    ) -> Result<(Vec<ArtifactVersion>, Vec<ArtifactTag>), SourceError> {
+        let versions_stdout = self
+            .json(
+                &[
+                    "artifacts".to_string(),
+                    "versions".to_string(),
+                    "list".to_string(),
+                    format!("--project={}", project_id),
+                    format!("--location={}", location),
+                    format!("--repository={}", repository),
+                    format!("--package={}", package),
+                    "--format=json".to_string(),
+                ],
+                "gcloud versions",
+            )
+            .await?;
+        let versions: Vec<ArtifactVersion> =
+            serde_json::from_str(&versions_stdout).map_err(|_| SourceError::NotJson {
+                source: "gcloud versions",
+            })?;
+
+        // La segunda lectura es independiente: si tags falla, las
+        // versiones ya cargadas no se pierden; los tags quedan vacíos y
+        // la vista usará los embebidos en las versiones.
+        let tags: Vec<ArtifactTag> = match self
+            .json(
+                &[
+                    "artifacts".to_string(),
+                    "tags".to_string(),
+                    "list".to_string(),
+                    format!("--project={}", project_id),
+                    format!("--location={}", location),
+                    format!("--repository={}", repository),
+                    format!("--package={}", package),
+                    "--format=json".to_string(),
+                ],
+                "gcloud tags",
+            )
+            .await
+        {
+            Ok(stdout) => serde_json::from_str(&stdout).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Ok((versions, tags))
+    }
+}
+
+/// Campos parciales del repositorio. El `name` embebe
+/// projects/PROJ/locations/LOC/repositories/NAME.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct ArtifactRepository {
+    pub name: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl ArtifactRepository {
+    pub fn location(&self) -> &str {
+        self.name.split('/').nth(3).unwrap_or("")
+    }
+
+    pub fn repo_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or("")
+    }
+
+    /// El drill-down de versiones solo se abre en Docker standard; los
+    /// demás modos se listan con su modo y cobertura explícita.
+    pub fn drillable(&self) -> bool {
+        self.format == "DOCKER" && self.mode == "STANDARD_REPOSITORY"
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct ArtifactPackage {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl ArtifactPackage {
+    pub fn package_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or("")
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct ArtifactVersion {
+    pub name: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub create_time: String,
+    #[serde(default)]
+    pub update_time: String,
+}
+
+impl ArtifactVersion {
+    /// Digest SHA-256 del manifest: identidad de la versión.
+    pub fn digest(&self) -> Option<String> {
+        self.name
+            .rsplit_once("/versions/")
+            .and_then(|(_, d)| d.strip_prefix("sha256:"))
+            .map(|d| d.to_string())
+    }
+
+    pub fn package_path(&self) -> String {
+        match self.name.rsplit_once("/versions/") {
+            Some((pp, _)) => pp.to_string(),
+            None => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct ArtifactTag {
+    pub name: String,
+    /// Referencia de versión de la API por la que se une, no por string.
+    pub version: String,
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+
+    #[test]
+    fn lista_vacia_es_empty_y_no_error() {
+        let clusters: Vec<GkeCluster> = serde_json::from_str("[]").unwrap();
+        assert!(clusters.is_empty());
+        // Un proyecto sin permisos llega como Error, no como lista vacía;
+        // el mapping lo cubre el test de integración con binarios falsos.
+        let repos: Vec<ArtifactRepository> = serde_json::from_str(
+            r#"[{"name": "projects/p/locations/europe/repositories/r", "format": "DOCKER", "mode": "STANDARD_REPOSITORY"}]"#,
+        )
+        .unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].location(), "europe");
+        assert_eq!(repos[0].repo_name(), "r");
+        assert!(repos[0].drillable());
+        let non_docker: ArtifactRepository = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/maven-repo",
+            "format": "MAVEN",
+            "mode": "STANDARD_REPOSITORY"
+        }))
+        .unwrap();
+        // El drill-down de versiones no se abre fuera de Docker standard.
+        assert!(!non_docker.drillable());
+        let remote: ArtifactRepository = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/proxy",
+            "format": "DOCKER",
+            "mode": "REMOTE_REPOSITORY"
+        }))
+        .unwrap();
+        assert!(!remote.drillable());
+    }
+
+    #[test]
+    fn version_une_package_path_y_digest_por_la_api() {
+        let v: ArtifactVersion = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/r/packages/api/versions/sha256:91ab5b8d"
+        }))
+        .unwrap();
+        assert_eq!(v.digest().as_deref(), Some("91ab5b8d"));
+        assert_eq!(
+            v.package_path(),
+            "projects/p/locations/europe/repositories/r/packages/api"
+        );
+        let tag: ArtifactTag = serde_json::from_value(serde_json::json!({
+            "name": "projects/p/locations/europe/repositories/r/packages/api/tags/v1",
+            "version": "projects/p/locations/europe/repositories/r/packages/api/versions/sha256:91ab5b8d"
+        }))
+        .unwrap();
+        assert!(tag.version.ends_with("sha256:91ab5b8d"));
+    }
+}

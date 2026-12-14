@@ -117,3 +117,19 @@ async fn valores_del_usuario_viajan_como_un_argumento_limpio() {
         "cada valor viaja como un argumento único, sin interpolación"
     );
 }
+
+#[tokio::test]
+async fn stdout_grande_dentro_del_limite_parsea_completo() {
+    // Un inventario grande pero bajo el tope de 32 MiB debe cruzar
+    // íntegro: el runner no trunca silenciosamente.
+    let dir = tempfile::tempdir().unwrap();
+    let big = fake_script(
+        dir.path(),
+        "big",
+        "head -c 5242880 /dev/zero | tr '\\0' 'x'",
+    );
+    let out = process::run(&mut bin(&big), Duration::from_secs(15))
+        .await
+        .expect("5 MiB de stdout caben");
+    assert_eq!(out.stdout.len(), 5_242_880);
+}

@@ -6,6 +6,9 @@ pub enum Mode {
     Filter,
     Picker,
     Help,
+    /// Pantalla propia de Artifact Registry: su contrato de teclado está
+    /// separado del modo normal.
+    Artifacts,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +92,20 @@ pub fn map_key(mode: Mode, key: KeyEvent) -> Option<Action> {
             }
             _ => None,
         },
+        Mode::Artifacts => match key.code {
+            KeyCode::Up => Some(A::Up),
+            KeyCode::Down => Some(A::Down),
+            KeyCode::Enter => Some(A::Activate),
+            KeyCode::Esc => Some(A::Back),
+            KeyCode::Char(c) => match c.to_ascii_lowercase() {
+                'q' => Some(A::Quit),
+                'j' => Some(A::Down),
+                'k' => Some(A::Up),
+                'r' => Some(A::Refresh),
+                _ => None,
+            },
+            _ => None,
+        },
         Mode::Normal => match key.code {
             KeyCode::Up => Some(A::Up),
             KeyCode::Down => Some(A::Down),
@@ -141,7 +158,13 @@ mod tests {
     #[test]
     fn ctrl_c_sale_desde_todos_los_modos() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        for mode in [Mode::Normal, Mode::Filter, Mode::Picker, Mode::Help] {
+        for mode in [
+            Mode::Normal,
+            Mode::Filter,
+            Mode::Picker,
+            Mode::Help,
+            Mode::Artifacts,
+        ] {
             assert_eq!(map_key(mode, ctrl_c), Some(Action::Quit));
         }
     }

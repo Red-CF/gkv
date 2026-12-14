@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::model::{EventView, ResourceView};
 use crate::sources::{
-    gcloud::{Gcloud, Project},
+    gcloud::{ArtifactPackage, ArtifactRepository, ArtifactTag, ArtifactVersion, Gcloud, Project},
     kubectl::Kubectl,
     SourceError,
 };
@@ -44,6 +44,23 @@ pub enum Request {
         namespace: String,
         uid: String,
     },
+    /// Repositorios de Artifact Registry del proyecto.
+    ArtRepos {
+        gen: Gen,
+    },
+    /// Packages de un repositorio Docker, bajo selección.
+    ArtPackages {
+        gen: Gen,
+        location: String,
+        repository: String,
+    },
+    /// Versiones y tags de un package, en dos lecturas secuenciales.
+    ArtVersions {
+        gen: Gen,
+        location: String,
+        repository: String,
+        package: String,
+    },
 }
 
 pub struct EventsLoad {
@@ -63,6 +80,14 @@ pub struct SnapshotLoad {
 pub struct ContextsLoad {
     pub current: Option<String>,
     pub list: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct ArtVersionsLoad {
+    pub versions: Vec<ArtifactVersion>,
+    pub tags: Vec<ArtifactTag>,
+    pub version_time: SystemTime,
+    pub tag_time: SystemTime,
 }
 
 #[derive(Debug)]
@@ -92,6 +117,23 @@ pub enum Msg {
         gen: Gen,
         context: String,
         load: Result<SnapshotLoad, SourceError>,
+    },
+    ArtRepos {
+        gen: Gen,
+        result: Result<Vec<ArtifactRepository>, SourceError>,
+    },
+    ArtPackages {
+        gen: Gen,
+        location: String,
+        repository: String,
+        result: Result<Vec<ArtifactPackage>, SourceError>,
+    },
+    ArtVersions {
+        gen: Gen,
+        location: String,
+        repository: String,
+        package: String,
+        result: Result<ArtVersionsLoad, SourceError>,
     },
 }
 
@@ -208,6 +250,63 @@ async fn run(
                 None => Err(unavailable()),
             };
             let _ = tx.send(Msg::Events { gen, result });
+        }
+        Request::ArtRepos { gen } => {
+            let result = match gcloud {
+                Some(g) => {
+                    let project = g.active_project().await.unwrap_or_default();
+                    g.artifact_repositories(&project).await
+                }
+                None => Err(unavailable()),
+            };
+            let _ = tx.send(Msg::ArtRepos { gen, result });
+        }
+        Request::ArtPackages {
+            gen,
+            location,
+            repository,
+        } => {
+            let result = match gcloud {
+                Some(g) => {
+                    let project = g.active_project().await.unwrap_or_default();
+                    g.artifact_packages(&project, &location, &repository).await
+                }
+                None => Err(unavailable()),
+            };
+            let _ = tx.send(Msg::ArtPackages {
+                gen,
+                location,
+                repository,
+                result,
+            });
+        }
+        Request::ArtVersions {
+            gen,
+            location,
+            repository,
+            package,
+        } => {
+            let result = match gcloud {
+                Some(g) => {
+                    let project = g.active_project().await.unwrap_or_default();
+                    g.artifact_versions_and_tags(&project, &location, &repository, &package)
+                        .await
+                        .map(|(v, t)| ArtVersionsLoad {
+                            versions: v,
+                            tags: t,
+                            version_time: SystemTime::now(),
+                            tag_time: SystemTime::now(),
+                        })
+                }
+                None => Err(unavailable()),
+            };
+            let _ = tx.send(Msg::ArtVersions {
+                gen,
+                location,
+                repository,
+                package,
+                result,
+            });
         }
         Request::Snapshot { gen, context } => {
             let load = match kubectl {
