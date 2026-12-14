@@ -1,0 +1,49 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Node",
+      "metadata": {
+        "name": "node-a",
+        "uid": "cccccccc-0000-4000-8000-000000000020",
+        "resourceVersion": "300",
+        "labels": { "kubernetes.io/os": "linux" }
+      },
+      "spec": {},
+      "status": {
+        "capacity": { "cpu": "4", "memory": "16Gi", "pods": "110" },
+        "allocatable": { "cpu": "3800m", "memory": "14Gi", "pods": "110" },
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "lastHeartbeatTime": "2026-12-14T12:00:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Node",
+      "metadata": {
+        "name": "node-b",
+        "uid": "cccccccc-0000-4000-8000-000000000021",
+        "resourceVersion": "301"
+      },
+      "spec": {},
+      "status": {
+        "capacity": { "cpu": "4", "memory": "16Gi", "pods": "110" },
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "Unknown",
+            "reason": "NodeStatusUnknown",
+            "lastHeartbeatTime": "2026-12-14T09:41:00Z"
+          }
+        ]
+      }
+    }
+  ]
+}

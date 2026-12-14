@@ -1,0 +1,30 @@
+[
+  {
+    "createTime": "2026-01-10T09:00:00.000Z",
+    "labels": {
+      "environment": "dev",
+      "goog-terraform-provisioned": "true",
+      "managed_by": "terragrunt",
+      "provider": "internal"
+    },
+    "lifecycleState": "ACTIVE",
+    "name": "example-dev-platform",
+    "parent": {
+      "id": "000000000000",
+      "type": "organization"
+    },
+    "projectId": "example-dev-platform",
+    "projectNumber": "123456789012"
+  },
+  {
+    "createTime": "2026-02-02T14:30:00.000Z",
+    "labels": {
+      "environment": "prod",
+      "goog-terraform-provisioned": "true"
+    },
+    "lifecycleState": "ACTIVE",
+    "name": "example-prod-registry",
+    "projectId": "example-prod-registry",
+    "projectNumber": "123456789013"
+  }
+]

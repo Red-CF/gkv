@@ -1,0 +1,81 @@
+# GKV command contract (M0)
+
+Validated 2026-12-14 against Google Cloud SDK 594.0.1, kubectl 1.35.2,
+Rust 1.99.0. Every command below runs with explicit `--format=json`
+(or `-o json` for kubectl) and is executed as a process with separate
+arguments, never through a shell.
+
+## Status legend
+
+- VALIDATED: shape captured from real authorized output this session.
+- SEEN-ERROR: real error shape captured (exit status, stderr).
+- UNVALIDATED: not confirmed against a real source. Fixture shape comes
+  from public API examples. Must not be trusted for parsing decisions
+  until a real authorized response is captured.
+
+## gcloud (sequential only; parallel execution is not supported)
+
+| Purpose       | Command | Status |
+|---------------|---------|--------|
+| Projects      | `gcloud projects list --quiet --format=json` | VALIDATED |
+| Clusters      | `gcloud container clusters list --project=<ID> --quiet --format=json` | VALIDATED (see notes) |
+| Repositories  | `gcloud artifacts repositories list --project=<ID> --location=all --format=json` | VALIDATED |
+| Packages      | `gcloud artifacts packages list --project=<ID> --location=<LOC> --repository=<REPO> --format=json` | UNVALIDATED |
+| Versions      | `gcloud artifacts versions list --project=<ID> --location=<LOC> --repository=<REPO> --package=<PACKAGE> --format=json` | UNVALIDATED |
+| Tags          | `gcloud artifacts tags list --project=<ID> --location=<LOC> --repository=<REPO> --package=<PACKAGE> --format=json` | UNVALIDATED |
+
+Notes captured from real runs:
+
+- `projects list` against the connected organization returned 7244
+  projects. The runner must support `--limit` and must label partial
+  results as partial. Never treat one page as a complete inventory.
+- `container clusters list` on a project lacking IAM
+  `container.clusters.list` exits non-zero with stderr:
+  `ERROR: (gcloud.container.clusters.list) ResponseError: code=403,
+  message=Required "container.clusters.list" permission(s) for
+  "projects/<ID>"...`. The runner must surface this exit status and
+  stderr per project instead of treating the source as broken.
+- `artifacts repositories list` exposes per repository:
+  `createTime`, `description`, `format` (`DOCKER`), `mode`
+  (`STANDARD_REPOSITORY`), `name`
+  (`projects/<ID>/locations/<LOC>/repositories/<NAME>`), `updateTime`,
+  `vulnerabilityScanningConfig`. Location `all` works and the project
+  name embedded in `name` carries the location prefix
+  (e.g. `asia.gcr.io`).
+
+## kubectl
+
+| Purpose       | Command | Status |
+|---------------|---------|--------|
+| Current context | `kubectl config current-context` | VALIDATED |
+| Contexts      | `kubectl config get-contexts -o name` | VALIDATED |
+| Namespaces    | `kubectl --context=<CTX> get namespaces -o json` | UNVALIDATED (network) |
+| Workloads     | `kubectl --context=<CTX> get deployments,replicasets,pods,services,ingresses,hpas --all-namespaces -o json` | UNVALIDATED (network) |
+| Nodes         | `kubectl --context=<CTX> get nodes -o json` | UNVALIDATED (network) |
+| Events        | `kubectl --context=<CTX> --namespace=<NS> get events --field-selector=involvedObject.uid=<UID> -o json` | UNVALIDATED (network) |
+
+Network note captured from real runs: the GKE control-plane endpoints
+observed in the local kubeconfig are not reachable from this machine
+right now (`dial tcp 34.175.x.x:443: i/o timeout`, kubectl memcache
+error `couldn't get current server API group list`). kubectl fixture
+shapes therefore come from public Kubernetes API examples.
+Real-cluster validation is explicitly pending and is a requirement
+for M7. Per-source timeouts in the runner must be short enough that an
+unreachable control plane does not freeze the TUI.
+
+## Fixtures
+
+`tests/fixtures/*.json` are sanitized and synthetic. No real project
+IDs, cluster names, hosts, certificates or tokens. Where this document
+says VALIDATED, the fixture keys mirror the real response envelope;
+values are invented. Where it says UNVALIDATED, keys come from the
+public API examples and may still change.
+
+## Errors the runner must distinguish
+
+- Binary not installed (ENOENT on the lookup path).
+- Exit status non-zero with stderr (permission denial as above).
+- Timeout: child killed; partial output discarded.
+- JSON parse failure.
+- Non-JSON output followed by exit 0 with stderr set.
+- Empty result list (present and not an error).

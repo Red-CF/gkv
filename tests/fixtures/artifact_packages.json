@@ -1,0 +1,15 @@
+[
+  {
+    "name": "projects/example-prod-registry/locations/europe/repositories/container-images/packages/example-api",
+    "format": "DOCKER",
+    "description": "Customer-facing API",
+    "createTime": "2025-06-01T08:00:00.000Z",
+    "updateTime": "2025-06-01T08:00:00.000Z"
+  },
+  {
+    "name": "projects/example-prod-registry/locations/europe/repositories/container-images/packages/migrate",
+    "format": "DOCKER",
+    "createTime": "2025-07-14T10:00:00.000Z",
+    "updateTime": "2025-07-14T10:00:00.000Z"
+  }
+]

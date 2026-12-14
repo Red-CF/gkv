@@ -1,0 +1,83 @@
+# gkv
+
+Read-only TUI in Rust that bridges Google Cloud projects, GKE clusters,
+Kubernetes resources and Docker image versions in Artifact Registry.
+Project, context, namespace and the origin of every snapshot stay visible
+while you navigate. It never modifies the kubeconfig, the active context,
+cluster resources or the local credentials.
+
+Under development. Implemented so far: the M0 command contract with
+fixtures (`docs/COMMANDS.md`) and the M1 terminal shell with static
+sample data. The data sources are not wired yet.
+
+## Why
+
+Alternating between `gcloud` and `kubectl` output to answer a question
+like "what resource is failing, in which cluster, and what image version
+does it run" costs context switches and increases the risk of reading
+the wrong cluster. This project exists to test whether a single view of
+Google Cloud and Kubernetes answers that question faster.
+
+## Prerequisites
+
+- `gcloud` installed and authenticated, with at least read access to the
+  projects involved.
+- `kubectl` installed, with at least one GKE context already prepared.
+  gkv does not run `get-credentials`, `use-context` or `set-context`.
+  Prepare contexts outside of gkv.
+- macOS or Linux.
+
+## Build and run
+
+```sh
+cargo build --release
+./target/release/gkv
+```
+
+Flags: `--project`, `--context`, `--namespace`, `--timeout` (seconds per
+source process, default 30).
+
+## Keys
+
+| Key | Action |
+|-----|--------|
+| `j/k`, arrows, PgUp/PgDn, Home/End | Move the selection |
+| `Tab` / `Shift-Tab` | Next / previous panel |
+| `p` / `c` / `n` | Choose project / context / namespace |
+| `/` | Open the filter. `Enter` applies it, `Esc` cancels |
+| `r` | Refresh |
+| `?` or F1 | Help overlay |
+| `q` or Ctrl-C | Quit |
+
+## Limits
+
+- Milestone 1 renders static sample data. Nothing is loaded from gcloud
+  or kubectl yet.
+- gkv executes read commands only. It never runs `apply`, `edit`,
+  `patch`, `delete`, `scale`, `rollout`, `exec`, `port-forward`,
+  `get-credentials`, `use-context` or `set-context`. It never reads
+  Secrets, ConfigMaps or `kubectl config view --raw`.
+- The `docs/COMMANDS.md` status table tracks which upstream shapes are
+  validated. Shapes marked UNVALIDATED must not be trusted for parsing
+  decisions until a real authorized response is captured.
+
+## Development
+
+```sh
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Setting `GKV_PANIC_PROBE=1` makes the program panic right after entering
+the terminal. It exists to verify that the terminal is restored when gkv
+crashes.
+
+Status of the milestone plan (M0 contract, M1 shell, M2 processes and
+parsers, M3 navigable route, M4 tree and events, M5 Artifact Registry
+versions, M6 packaging, M7 real validation): M0 and M1 done, M2 next.
+Real-cluster validation is pending because the GKE control planes
+observed in the local kubeconfig were unreachable during the M0 session.
+
+Crates.io publication is planned but not done. The crate name and the
+GitHub repository name still need an availability review before that.

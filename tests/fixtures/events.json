@@ -1,0 +1,50 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Event",
+      "metadata": {
+        "name": "example-api-init-8c4f.1887a1",
+        "namespace": "app",
+        "uid": "dddddddd-0000-4000-8000-000000000030",
+        "resourceVersion": "400"
+      },
+      "involvedObject": {
+        "kind": "Pod",
+        "namespace": "app",
+        "name": "example-api-init-8c4f",
+        "uid": "bbbbbbbb-0000-4000-8000-000000000013"
+      },
+      "reason": "BackOff",
+      "message": "Back-off restarting failed container server",
+      "type": "Warning",
+      "count": 27,
+      "lastTimestamp": "2026-12-14T11:58:00Z",
+      "source": { "component": "kubelet" }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Event",
+      "metadata": {
+        "name": "example-api-7d9f8ccd4-xk2pv.1886b0",
+        "namespace": "app",
+        "uid": "dddddddd-0000-4000-8000-000000000031",
+        "resourceVersion": "401"
+      },
+      "involvedObject": {
+        "kind": "Pod",
+        "namespace": "app",
+        "name": "example-api-7d9f8ccd4-xk2pv",
+        "uid": "bbbbbbbb-0000-4000-8000-000000000012"
+      },
+      "reason": "Started",
+      "message": "Started container server",
+      "type": "Normal",
+      "count": 1,
+      "lastTimestamp": "2026-12-12T09:33:00Z",
+      "source": { "component": "kubelet" }
+    }
+  ]
+}

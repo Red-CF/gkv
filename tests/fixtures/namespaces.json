@@ -1,0 +1,30 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Namespace",
+      "metadata": {
+        "name": "default",
+        "uid": "aaaaaaaa-0000-4000-8000-000000000001",
+        "resourceVersion": "100",
+        "labels": { "kubernetes.io/metadata.name": "default" }
+      },
+      "spec": {},
+      "status": { "phase": "Active" }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Namespace",
+      "metadata": {
+        "name": "app",
+        "uid": "aaaaaaaa-0000-4000-8000-000000000002",
+        "resourceVersion": "101"
+      },
+      "spec": {},
+      "status": { "phase": "Active" }
+    }
+  ],
+  "kind": "List",
+  "metadata": { "resourceVersion": "102" }
+}

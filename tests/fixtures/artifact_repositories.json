@@ -1,0 +1,28 @@
+[
+  {
+    "createTime": "2025-01-30T11:45:18.928466Z",
+    "description": "Created by gcloud",
+    "format": "DOCKER",
+    "mode": "STANDARD_REPOSITORY",
+    "name": "projects/example-prod-registry/locations/europe/repositories/container-images",
+    "updateTime": "2025-01-30T11:45:18.928466Z",
+    "vulnerabilityScanningConfig": {
+      "enablementConfig": "SCANNING_AUTOMATIC"
+    }
+  },
+  {
+    "createTime": "2025-02-12T16:20:00.123456Z",
+    "description": "Registry mirror",
+    "format": "DOCKER",
+    "mode": "REMOTE_REPOSITORY",
+    "name": "projects/example-prod-registry/locations/europe/repositories/proxy-images",
+    "updateTime": "2025-02-12T16:20:00.123456Z"
+  },
+  {
+    "createTime": "2025-03-05T09:10:00.000Z",
+    "format": "MAVEN",
+    "mode": "STANDARD_REPOSITORY",
+    "name": "projects/example-prod-registry/locations/europe/repositories/libs-maven",
+    "updateTime": "2025-03-05T09:10:00.000Z"
+  }
+]
