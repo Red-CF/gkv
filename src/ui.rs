@@ -1,6 +1,7 @@
 use crate::app::{App, PickerTarget};
 use crate::keys::Mode;
 use gkv::model::LoadState;
+use gkv::relations::relations_for;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
@@ -98,8 +99,14 @@ fn draw_resources(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         .map(|(i, r)| {
             let marker = if i == app.selected { "> " } else { "  " };
             ListItem::new(Line::from(format!(
-                "{marker}{:11} {:11} {:16} {}",
-                r.kind, r.name, r.namespace, r.state
+                "{marker}{:<7} {:9} {:12} {:16} {}",
+                gkv::model::severity(r).label(),
+                r.kind,
+                // Los nombres que no caben se cortan en pantalla; el
+                // detalle guarda el nombre completo.
+                &r.name[..r.name.len().min(12)],
+                r.namespace,
+                r.state
             )))
         })
         .collect();
@@ -115,12 +122,82 @@ fn draw_resources(frame: &mut ratatui::Frame, area: Rect, app: &App) {
 
 fn draw_detail(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let rows = app.visible_resources();
-    let mut lines: Vec<Line> = match rows.get(app.selected) {
-        Some(r) => detail_lines(r),
-        None => vec![Line::from("(sin recursos para el filtro actual)")],
+    let lines: Vec<Line> = match (rows.get(app.selected), app.detail_mode) {
+        (Some(r), crate::app::DetailMode::Tree) => {
+            let mut l = Vec::new();
+            l.push(Line::from(format!("Árbol de {}/{}", r.kind, r.name)));
+            let rels = relations_for(r, &app.resources, &app.nodes);
+            if rels.is_empty() {
+                l.push(Line::from("(sin relaciones declaradas en el snapshot)"));
+            }
+            for rel in rels {
+                let mark = if rel.unresolved { "⇢" } else { "→" };
+                l.push(Line::from(format!(
+                    "{} {} · {} {}",
+                    mark,
+                    rel.to,
+                    rel.evidence.label(),
+                    if rel.unresolved { "[no resuelto]" } else { "" }
+                )));
+            }
+            l.push(Line::from(""));
+            l.push(Line::from("(resuelto por UID; ⇢ = referencia no resuelta)"));
+            l
+        }
+        (Some(_r), crate::app::DetailMode::Events) => match app.events_state.state {
+            gkv::model::LoadState::Loading => vec![Line::from("eventos: cargando…")],
+            gkv::model::LoadState::Empty => vec![Line::from("sin eventos para este objeto")],
+            gkv::model::LoadState::Error | gkv::model::LoadState::Stale => vec![
+                Line::from("eventos: error de lectura"),
+                Line::from(
+                    app.events_state
+                        .error
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect::<String>(),
+                ),
+            ],
+            gkv::model::LoadState::Ready => app
+                .events
+                .iter()
+                .map(|e| {
+                    let t = if e.kind == "Warning" { "!" } else { "·" };
+                    Line::from(format!(
+                        "{} {} ×{} {} {}",
+                        t, e.reason, e.count, e.last, e.message
+                    ))
+                })
+                .collect(),
+        },
+        (Some(r), crate::app::DetailMode::Summary) => {
+            let mut l = detail_lines(r);
+            l.extend(clusters_block(app));
+            l
+        }
+        (None, _) => vec![Line::from("(sin recursos para el filtro actual)")],
     };
-    // Inventario GKE del proyecto elegido, debajo del detalle.
-    lines.push(Line::from(""));
+    let para = Paragraph::new(lines).block(
+        Block::default()
+            .title(detail_title(app))
+            .borders(Borders::ALL)
+            .border_style(border_style(app.focus == crate::app::Panel::Detail))
+            .padding(Padding::horizontal(1)),
+    );
+    frame.render_widget(para, area);
+}
+
+fn detail_title(app: &App) -> &'static str {
+    match app.detail_mode {
+        crate::app::DetailMode::Summary => "Detalle",
+        crate::app::DetailMode::Tree => "Detalle · árbol [t para volver]",
+        crate::app::DetailMode::Events => "Detalle · eventos [e para volver]",
+    }
+}
+
+fn clusters_block(app: &App) -> Vec<Line<'_>> {
+    let mut lines: Vec<Line> = vec![Line::from("")];
     match app.clusters_state.state {
         LoadState::Loading => lines.push(Line::from("clusters: cargando…")),
         LoadState::Ready => {
@@ -144,14 +221,7 @@ fn draw_detail(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             app.clusters_state.error.as_deref().unwrap_or("")
         ))),
     }
-    let para = Paragraph::new(lines).block(
-        Block::default()
-            .title("Detalle")
-            .borders(Borders::ALL)
-            .border_style(border_style(app.focus == crate::app::Panel::Detail))
-            .padding(Padding::horizontal(1)),
-    );
-    frame.render_widget(para, area);
+    lines
 }
 
 fn detail_lines<'a>(r: &'a gkv::model::ResourceView) -> Vec<Line<'a>> {

@@ -2,7 +2,15 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::model::ResourceView;
+use crate::model::{EventView, ResourceView};
+
+pub fn events_from(stdout: &str) -> Vec<EventView> {
+    json_items(stdout)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| EventView::from_value(&item))
+        .collect()
+}
 
 use super::process;
 use super::SourceError;
@@ -101,6 +109,30 @@ impl Kubectl {
         parse_kinds(&stdout, &["Node"]).ok_or(SourceError::NotJson {
             source: "kubectl nodes",
         })
+    }
+
+    pub async fn events(
+        &self,
+        context: &str,
+        namespace: &str,
+        uid: &str,
+    ) -> Result<Vec<EventView>, SourceError> {
+        // Solo para el objeto seleccionado: el field-selector filtra por
+        // involvedObject.uid en el servidor.
+        let mut args = vec![
+            "--context".to_string(),
+            context.to_string(),
+            "--namespace".to_string(),
+            namespace.to_string(),
+            "get".to_string(),
+            "events".to_string(),
+            "--field-selector=involvedObject.uid=".to_string() + uid,
+            "-o".to_string(),
+            "json".to_string(),
+        ];
+        let _ = &mut args;
+        let out = self.run(&args, "kubectl events").await?;
+        Ok(events_from(&out.stdout))
     }
 
     async fn get(

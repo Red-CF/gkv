@@ -1,5 +1,5 @@
 use gkv::loader::{Msg, Request};
-use gkv::model::{LoadState, ResourceView};
+use gkv::model::{EventView, LoadState, ResourceView};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::keys::{Action, Mode};
@@ -24,6 +24,16 @@ pub enum Panel {
     Types,
     Resources,
     Detail,
+}
+
+/// Contenido del panel de detalle: resumen, árbol de relaciones o
+/// eventos bajo demanda del recurso elegido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailMode {
+    #[default]
+    Summary,
+    Tree,
+    Events,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +78,7 @@ pub struct App {
     pub pending_clusters: bool,
     pub pending_contexts: bool,
     pub pending_snapshot: bool,
+    pub pending_events: bool,
 
     pub active_project: Option<String>,
     pub current_project: Option<String>,
@@ -89,6 +100,11 @@ pub struct App {
     pub nodes_state: SourceState,
     pub snapshot_time: Option<String>,
     pub last_ok: bool,
+    pub detail_mode: DetailMode,
+    /// UID para el que ya se pidieron (o tienen) eventos.
+    pub events: Vec<EventView>,
+    pub events_state: SourceState,
+    pub events_for_uid: Option<String>,
 
     pub requests: UnboundedSender<Request>,
 }
@@ -116,6 +132,7 @@ impl App {
             pending_clusters: false,
             pending_contexts: false,
             pending_snapshot: false,
+            pending_events: false,
             active_project: None,
             current_project: None,
             projects: Vec::new(),
@@ -134,6 +151,10 @@ impl App {
             nodes_state: SourceState::default(),
             snapshot_time: None,
             last_ok: false,
+            detail_mode: DetailMode::Summary,
+            events: Vec::new(),
+            events_state: SourceState::default(),
+            events_for_uid: None,
             requests,
         };
         app.on_mount();
@@ -285,6 +306,11 @@ impl App {
         self.resources_state = loading();
         self.nodes.clear();
         self.nodes_state = loading();
+        // Los eventos pertenecen al snapshot del recurso elegido.
+        self.events.clear();
+        self.events_state = SourceState::default();
+        self.events_for_uid = None;
+        self.pending_events = false;
         self.gen += 1;
         self.pending_snapshot = true;
         let _ = self.requests.send(Request::Snapshot {
@@ -411,8 +437,10 @@ impl App {
             A::PickContext => self.open_picker(PickerTarget::Context),
             A::PickNamespace => self.open_picker(PickerTarget::Namespace),
             A::Refresh => self.refresh_snapshot(),
-            // t/e/a/u llegan con M4/M5: nada visible todavía.
-            A::ShowTree | A::ShowEvents | A::OpenArtifacts | A::ShowUsage => {}
+            A::ShowTree => self.set_detail(DetailMode::Tree),
+            A::ShowEvents => self.set_detail(DetailMode::Events),
+            // a/u llegan con M5: nada visible todavía.
+            A::OpenArtifacts | A::ShowUsage => {}
             A::Input(_) | A::Erase | A::ApplyFilter => {}
         }
     }
@@ -427,6 +455,46 @@ impl App {
             self.selected = (self.selected + 1).min(self.rows - 1);
             self.sync_selection();
         }
+    }
+
+    /// Cambia el panel de detalle y carga eventos solo la primera vez
+    /// para el UID elegido.
+    fn set_detail(&mut self, mode: DetailMode) {
+        self.detail_mode = mode;
+        if mode == DetailMode::Events {
+            self.load_events_if_needed();
+        }
+    }
+
+    pub fn load_events_if_needed(&mut self) {
+        let Some(selected) = self
+            .visible_resources()
+            .get(self.selected)
+            .cloned()
+            .map(|r| (r.uid.clone(), r.namespace.clone()))
+        else {
+            return;
+        };
+        let (uid, namespace) = selected;
+        if self.events_for_uid.as_deref() == Some(uid.as_str())
+            && !matches!(self.events_state.state, LoadState::Loading)
+        {
+            return; // ya cargados, no duplicar procesos
+        }
+        if self.pending_events {
+            return;
+        }
+        self.gen += 1;
+        self.pending_events = true;
+        self.events_for_uid = Some(uid.clone());
+        self.events.clear();
+        self.events_state = loading();
+        let _ = self.requests.send(Request::Events {
+            gen: self.gen,
+            context: self.context.clone().unwrap_or_default(),
+            namespace,
+            uid,
+        });
     }
 
     fn focus_contexts(&mut self) {
@@ -511,6 +579,33 @@ impl App {
                     }
                     Err(e) => {
                         self.contexts_state = error_state(e.to_string());
+                    }
+                }
+            }
+            Msg::Events { gen, result } => {
+                if gen != self.gen {
+                    return;
+                }
+                self.pending_events = false;
+                match result {
+                    Ok(events) => {
+                        self.events = events;
+                        self.events_state = if self.events.is_empty() {
+                            // Sin eventos es un resultado normal, no un
+                            // error de permiso.
+                            SourceState {
+                                state: LoadState::Empty,
+                                error: None,
+                            }
+                        } else {
+                            SourceState {
+                                state: LoadState::Ready,
+                                error: None,
+                            }
+                        };
+                    }
+                    Err(e) => {
+                        self.events_state = error_state(e.to_string());
                     }
                 }
             }
@@ -780,6 +875,7 @@ mod msg_tests {
 
     fn view(kind: &str, name: &str) -> gkv::model::ResourceView {
         gkv::model::ResourceView {
+            raw_kind: kind.to_string(),
             kind: kind.to_string(),
             name: name.to_string(),
             namespace: "app".to_string(),

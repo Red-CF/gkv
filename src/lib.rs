@@ -3,4 +3,5 @@
 
 pub mod loader;
 pub mod model;
+pub mod relations;
 pub mod sources;

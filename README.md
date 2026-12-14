@@ -51,6 +51,7 @@ source process, default 30).
 | `j/k`, arrows, PgUp/PgDn, Home/End | Move the selection |
 | `Tab` / `Shift-Tab` | Next / previous panel |
 | `p` / `c` / `n` | Choose project / context / namespace |
+| `t` / `e` | Tree of relations / events of the selection |
 | `/` | Open the filter. `Enter` applies it, `Esc` cancels |
 | `r` | Refresh |
 | `?` or F1 | Help overlay |

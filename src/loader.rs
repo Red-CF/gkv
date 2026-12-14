@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc;
 
-use crate::model::ResourceView;
+use crate::model::{EventView, ResourceView};
 use crate::sources::{
     gcloud::{Gcloud, Project},
     kubectl::Kubectl,
@@ -37,6 +37,18 @@ pub enum Request {
         gen: Gen,
         context: String,
     },
+    /// Eventos bajo demanda: solo para el objeto seleccionado.
+    Events {
+        gen: Gen,
+        context: String,
+        namespace: String,
+        uid: String,
+    },
+}
+
+pub struct EventsLoad {
+    pub events: Result<Vec<EventView>, SourceError>,
+    pub time: SystemTime,
 }
 
 #[derive(Debug)]
@@ -55,6 +67,10 @@ pub struct ContextsLoad {
 
 #[derive(Debug)]
 pub enum Msg {
+    Events {
+        gen: Gen,
+        result: Result<Vec<EventView>, SourceError>,
+    },
     ActiveProject {
         gen: Gen,
         result: Result<String, SourceError>,
@@ -180,6 +196,18 @@ async fn run(
                 None => Err(unavailable()),
             };
             let _ = tx.send(Msg::Contexts { gen, result });
+        }
+        Request::Events {
+            gen,
+            context,
+            namespace,
+            uid,
+        } => {
+            let result = match kubectl {
+                Some(k) => k.events(&context, &namespace, &uid).await,
+                None => Err(unavailable()),
+            };
+            let _ = tx.send(Msg::Events { gen, result });
         }
         Request::Snapshot { gen, context } => {
             let load = match kubectl {
