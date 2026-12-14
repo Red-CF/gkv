@@ -20,9 +20,9 @@ arguments, never through a shell.
 | Projects      | `gcloud projects list --quiet --format=json` | VALIDATED |
 | Clusters      | `gcloud container clusters list --project=<ID> --quiet --format=json` | VALIDATED (see notes) |
 | Repositories  | `gcloud artifacts repositories list --project=<ID> --location=all --format=json` | VALIDATED |
-| Packages      | `gcloud artifacts packages list --project=<ID> --location=<LOC> --repository=<REPO> --format=json` | UNVALIDATED |
-| Versions      | `gcloud artifacts versions list --project=<ID> --location=<LOC> --repository=<REPO> --package=<PACKAGE> --format=json` | UNVALIDATED |
-| Tags          | `gcloud artifacts tags list --project=<ID> --location=<LOC> --repository=<REPO> --package=<PACKAGE> --format=json` | UNVALIDATED |
+| Packages      | `gcloud artifacts packages list --project=<ID> --location=<LOC> --repository=<REPO> --format=json` | UNVALIDATED. Fixture: artifact_packages.json |
+| Versions      | `gcloud artifacts versions list --project=<ID> --location=<LOC> --repository=<REPO> --package=<PACKAGE> --format=json` | UNVALIDATED. Fixture: artifact_versions.json |
+| Tags          | `gcloud artifacts tags list --project=<ID> --location=<LOC> --repository=<REPO> --package=<PACKAGE> --format=json` | UNVALIDATED. Fixture: artifact_tags.json |
 
 Notes captured from real runs:
 
@@ -83,7 +83,7 @@ unreachable control plane does not freeze the TUI.
 
 ## Fixtures
 
-(M2-M3)
+(M2-M5)
 
 `tests/fixtures/*.json` are sanitized and synthetic. No real project
 IDs, cluster names, hosts, certificates or tokens. Where this document

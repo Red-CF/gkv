@@ -1,7 +1,10 @@
 use crate::app::{App, PickerTarget};
 use crate::keys::Mode;
+use gkv::artifacts::ImageLink;
+use gkv::artifacts::{classify_links, image_links, version_usage, ImageEvidence};
 use gkv::model::LoadState;
 use gkv::relations::relations_for;
+use gkv::sources::gcloud::ArtifactVersion;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
@@ -40,6 +43,10 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     draw_resources(frame, columns[1], app);
     draw_detail(frame, columns[2], app);
     draw_footer(frame, vertical[2], app);
+    if app.mode == Mode::Artifacts {
+        draw_artifacts(frame, vertical[1], app);
+        draw_art_usage(frame, area, app);
+    }
     if app.mode == Mode::Help {
         draw_help(frame, area);
     }
@@ -202,6 +209,171 @@ fn detail_title(app: &App) -> &'static str {
     }
 }
 
+fn draw_artifacts(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    use crate::app::ArtLevel;
+    let rows: Vec<String> = match app.art_level {
+        ArtLevel::Repos => app
+            .art_repos
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let marker = if i == app.art_repo_sel { ">" } else { " " };
+                let drill = if r.drillable() { "docker" } else { "listado" };
+                format!(
+                    "{marker} {:12} {:22} {:8} {:10} {}",
+                    r.location(),
+                    r.repo_name(),
+                    r.format,
+                    r.mode,
+                    drill
+                )
+            })
+            .collect(),
+        ArtLevel::Packages => app
+            .art_packages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let marker = if i == app.art_package_sel { ">" } else { " " };
+                format!("{marker} {}", p.package_name())
+            })
+            .collect(),
+        ArtLevel::Versions => {
+            let counts = version_usage(&app.art_versions, &usage_links(app));
+            app.art_versions
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let marker = if i == app.art_version_sel { ">" } else { " " };
+                    let tags = v.tags.join(", ");
+                    let usage = counts[i];
+                    format!("{marker} {:18} {:2} Pods {}", digest_short(v), usage, tags)
+                })
+                .collect()
+        }
+    };
+    let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+    let level = level_title(app);
+    let title = format!(
+        "Artifact Registry · {} · {}",
+        level,
+        app.current_project.as_deref().unwrap_or("-")
+    );
+    let list = List::new(lines).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .padding(Padding::horizontal(1)),
+    );
+    frame.render_widget(list, area);
+}
+
+/// Bloque de uso de la versión elegida: qué Pods conectan y con qué
+/// evidencia, según lo cargado en el snapshot.
+fn draw_art_usage(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    use crate::app::ArtLevel;
+    if app.art_level != ArtLevel::Versions || !app.art_usage_visible {
+        return;
+    }
+    let Some(version) = app.art_versions.get(app.art_version_sel) else {
+        return;
+    };
+    let mut lines: Vec<Line> = vec![Line::from(format!(
+        "Usos de {} (evidencia sobre el snapshot):",
+        digest_short(version)
+    ))];
+    // Evidencia por digest observado y por tag movido.
+    let pods: Vec<_> = app
+        .resources
+        .iter()
+        .filter(|r| r.raw_kind == "Pod")
+        .cloned()
+        .collect();
+    let mut links = image_links(&pods);
+    classify_links(&mut links, &app.art_versions);
+    let target_digest = version.digest();
+    let mut shown = 0;
+    for l in links.iter() {
+        let wanted = match (&l.observed_digest, &target_digest) {
+            (Some(obs), Some(d)) if obs == d => Some(ImageEvidence::DigestMatch.label()),
+            _ => None,
+        };
+        if wanted.is_none() {
+            continue;
+        }
+        let pod_name = app
+            .resources
+            .iter()
+            .find(|r| r.uid == l.pod_uid)
+            .map(|r| r.name.as_str())
+            .unwrap_or("?");
+        lines.push(Line::from(format!(
+            "  Pod/{} · {} · {}",
+            pod_name,
+            l.container,
+            wanted.unwrap_or("")
+        )));
+        shown += 1;
+        if shown >= 6 {
+            break;
+        }
+    }
+    if shown == 0 {
+        lines.push(Line::from(
+            "  (ningún Pod del snapshot observa este digest)",
+        ));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("[u] ocultar esta lista"));
+    let block = Paragraph::new(lines).block(
+        Block::default()
+            .title("Uso de la versión")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .padding(Padding::horizontal(1)),
+    );
+    frame.render_widget(block, area);
+}
+
+fn level_title(app: &App) -> String {
+    use crate::app::ArtLevel;
+    let repo = app
+        .art_repos
+        .get(app.art_repo_sel)
+        .map(|r| r.repo_name().to_string())
+        .unwrap_or_default();
+    let pkg = app
+        .art_packages
+        .get(app.art_package_sel)
+        .map(|p| p.package_name().to_string())
+        .unwrap_or_default();
+    match app.art_level {
+        ArtLevel::Repos => "repositorios".to_string(),
+        ArtLevel::Packages => format!("repositorio {repo} · packages"),
+        ArtLevel::Versions => {
+            format!("repositorio {repo} · package {pkg} · versiones")
+        }
+    }
+}
+
+fn digest_short(v: &ArtifactVersion) -> String {
+    match v.digest() {
+        Some(d) => format!("sha256:{}…", &d[..d.len().min(8)]),
+        None => "(sin digest)".to_string(),
+    }
+}
+
+fn usage_links(app: &App) -> Vec<ImageLink> {
+    let pods: Vec<_> = app
+        .resources
+        .iter()
+        .filter(|r| r.raw_kind == "Pod")
+        .cloned()
+        .collect();
+    image_links(&pods)
+}
+
 fn clusters_block(app: &App) -> Vec<Line<'_>> {
     let mut lines: Vec<Line> = vec![Line::from("")];
     match app.clusters_state.state {
@@ -266,6 +438,9 @@ fn footer_hints(app: &App) -> &'static str {
         Mode::Filter => "[Texto] [Enter] aplicar · [Esc] cancelar",
         Mode::Picker => "[j/k] navegar · [Enter] elegir · [q/Esc] cerrar",
         Mode::Help => "[q/Esc/?] cerrar ayuda",
+        Mode::Artifacts => {
+            "[j/k] navegar · [Enter] abrir · [r] refrescar nivel · [Esc/q] subir o salir"
+        }
         Mode::Normal => {
             "[r] refrescar · [/] filtrar · [?] ayuda · [p] proyecto · [c] contexto · [n] ns"
         }

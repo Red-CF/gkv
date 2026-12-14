@@ -1,5 +1,6 @@
 use gkv::loader::{Msg, Request};
 use gkv::model::{EventView, LoadState, ResourceView};
+use gkv::sources::gcloud::{ArtifactPackage, ArtifactRepository, ArtifactVersion};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::keys::{Action, Mode};
@@ -34,6 +35,16 @@ pub enum DetailMode {
     Summary,
     Tree,
     Events,
+}
+
+/// Estado de la pantalla Artifact Registry: tres niveles y el detalle
+/// de uso de una versión. Las listas se cargan bajo selección.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArtLevel {
+    #[default]
+    Repos,
+    Packages,
+    Versions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +90,20 @@ pub struct App {
     pub pending_contexts: bool,
     pub pending_snapshot: bool,
     pub pending_events: bool,
+    pub art_mode: bool,
+    pub art_level: ArtLevel,
+    pub art_repos: Vec<ArtifactRepository>,
+    pub art_repos_state: SourceState,
+    pub art_repo_sel: usize,
+    pub art_packages: Vec<ArtifactPackage>,
+    pub art_packages_state: SourceState,
+    pub art_package_sel: usize,
+    pub art_versions: Vec<ArtifactVersion>,
+    pub art_versions_state: SourceState,
+    pub art_version_sel: usize,
+    pub art_pending: bool,
+    pub art_tag_time: Option<String>,
+    pub art_usage_visible: bool,
 
     pub active_project: Option<String>,
     pub current_project: Option<String>,
@@ -133,6 +158,20 @@ impl App {
             pending_contexts: false,
             pending_snapshot: false,
             pending_events: false,
+            art_mode: false,
+            art_level: ArtLevel::Repos,
+            art_repos: Vec::new(),
+            art_repos_state: SourceState::default(),
+            art_repo_sel: 0,
+            art_packages: Vec::new(),
+            art_packages_state: SourceState::default(),
+            art_package_sel: 0,
+            art_versions: Vec::new(),
+            art_versions_state: SourceState::default(),
+            art_version_sel: 0,
+            art_pending: false,
+            art_tag_time: None,
+            art_usage_visible: false,
             active_project: None,
             current_project: None,
             projects: Vec::new(),
@@ -210,6 +249,7 @@ impl App {
         use Action as A;
         match self.mode {
             Mode::Normal => self.dispatch_normal(action),
+            Mode::Artifacts => self.dispatch_artifacts(action),
             Mode::Filter => match action {
                 A::Input(c) => self.draft.push(c),
                 A::Erase => {
@@ -322,7 +362,7 @@ impl App {
         let Some(context) = self.context.clone() else {
             return;
         };
-        if self.pending_snapshot {
+        if self.pending_snapshot || self.art_mode {
             return; // mantener r pulsada no encola procesos duplicados
         }
         self.gen += 1;
@@ -438,9 +478,8 @@ impl App {
             A::Refresh => self.refresh_snapshot(),
             A::ShowTree => self.set_detail(DetailMode::Tree),
             A::ShowEvents => self.set_detail(DetailMode::Events),
-            // a/u llegan con M5: nada visible todavía.
-            A::OpenArtifacts | A::ShowUsage => {}
-            A::Input(_) | A::Erase | A::ApplyFilter => {}
+            A::OpenArtifacts => self.open_artifacts(),
+            A::Input(_) | A::Erase | A::ApplyFilter | A::ShowUsage => {}
         }
     }
 
@@ -454,6 +493,132 @@ impl App {
             self.selected = (self.selected + 1).min(self.rows - 1);
             self.sync_selection();
         }
+    }
+
+    /// Abre la pantalla de Artifact Registry y pide los repositorios una
+    /// sola vez por generación.
+    fn open_artifacts(&mut self) {
+        self.art_mode = true;
+        self.mode = Mode::Artifacts;
+        self.art_level = ArtLevel::Repos;
+        if !self.art_pending && self.art_repos.is_empty() {
+            self.art_pending = true;
+            self.gen += 1;
+            self.art_repos_state = loading();
+            let _ = self.requests.send(Request::ArtRepos { gen: self.gen });
+        }
+    }
+
+    /// Navegación de la pantalla Artifact Registry: bajar y subir niveles,
+    /// refrescar el nivel visible y salir con Esc o q.
+    fn dispatch_artifacts(&mut self, action: Action) {
+        use Action as A;
+        match action {
+            A::Quit => self.should_quit = true,
+            A::Back => self.art_back(),
+            A::Up => match self.art_level {
+                ArtLevel::Repos => self.art_repo_sel = self.art_repo_sel.saturating_sub(1),
+                ArtLevel::Packages => self.art_package_sel = self.art_package_sel.saturating_sub(1),
+                ArtLevel::Versions => self.art_version_sel = self.art_version_sel.saturating_sub(1),
+            },
+            A::Down => match self.art_level {
+                ArtLevel::Repos => {
+                    if !self.art_repos.is_empty() {
+                        self.art_repo_sel = (self.art_repo_sel + 1).min(self.art_repos.len() - 1);
+                    }
+                }
+                ArtLevel::Packages => {
+                    if !self.art_packages.is_empty() {
+                        self.art_package_sel =
+                            (self.art_package_sel + 1).min(self.art_packages.len() - 1);
+                    }
+                }
+                ArtLevel::Versions => {
+                    if !self.art_versions.is_empty() {
+                        self.art_version_sel =
+                            (self.art_version_sel + 1).min(self.art_versions.len() - 1);
+                    }
+                }
+            },
+            A::Activate => match self.art_level {
+                ArtLevel::Repos => self.open_art_packages_for_selection(),
+                ArtLevel::Packages => self.open_art_versions_for_selection(),
+                ArtLevel::Versions => {} // el detalle de versión vive en la misma pantalla
+            },
+            A::Refresh => self.art_refresh_level(),
+            A::ShowUsage => {
+                if self.art_level == ArtLevel::Versions {
+                    self.art_usage_visible = !self.art_usage_visible;
+                }
+            }
+            A::Input(_) | A::Erase | A::ApplyFilter => {}
+            _ => {}
+        }
+    }
+
+    fn art_back(&mut self) {
+        match self.art_level {
+            ArtLevel::Repos => {
+                self.art_mode = false;
+                self.mode = Mode::Normal;
+            }
+            ArtLevel::Packages => self.art_level = ArtLevel::Repos,
+            ArtLevel::Versions => self.art_level = ArtLevel::Packages,
+        }
+    }
+
+    fn art_refresh_level(&mut self) {
+        if self.art_pending {
+            return;
+        }
+        self.gen += 1;
+        match self.art_level {
+            ArtLevel::Repos => {
+                self.art_repos_state = loading();
+                self.art_pending = true;
+                let _ = self.requests.send(Request::ArtRepos { gen: self.gen });
+            }
+            ArtLevel::Packages => self.open_art_packages_for_selection(),
+            ArtLevel::Versions => self.open_art_versions_for_selection(),
+        }
+    }
+
+    fn open_art_packages_for_selection(&mut self) {
+        let Some(repo) = self.art_repos.get(self.art_repo_sel) else {
+            return;
+        };
+        if !repo.drillable() {
+            // Solo Docker standard abre packages: el resto se lista con
+            // su modo y una cobertura explícita.
+            return;
+        }
+        self.art_level = ArtLevel::Packages;
+        self.art_packages.clear();
+        self.art_packages_state = loading();
+        self.art_pending = true;
+        self.gen += 1;
+        let _ = self.requests.send(Request::ArtPackages {
+            gen: self.gen,
+            location: repo.location().to_string(),
+            repository: repo.repo_name().to_string(),
+        });
+    }
+
+    fn open_art_versions_for_selection(&mut self) {
+        let Some(pkg) = self.art_packages.get(self.art_package_sel) else {
+            return;
+        };
+        self.art_level = ArtLevel::Versions;
+        self.art_versions.clear();
+        self.art_versions_state = loading();
+        self.art_pending = true;
+        self.gen += 1;
+        let _ = self.requests.send(Request::ArtVersions {
+            gen: self.gen,
+            location: self.art_repos[self.art_repo_sel].location().to_string(),
+            repository: self.art_repos[self.art_repo_sel].repo_name().to_string(),
+            package: pkg.package_name().to_string(),
+        });
     }
 
     /// Cambia el panel de detalle y carga eventos solo la primera vez
@@ -607,6 +772,65 @@ impl App {
                         self.events_state = error_state(e.to_string());
                     }
                 }
+            }
+            Msg::ArtRepos { gen, result } => {
+                if gen != self.gen || !self.art_mode {
+                    return;
+                }
+                self.art_pending = false;
+                match result {
+                    Ok(repos) => {
+                        self.art_repos = repos;
+                        self.art_repos_state = ready_or_empty(&self.art_repos);
+                    }
+                    Err(e) => {
+                        self.art_repos_state = error_state(e.to_string());
+                    }
+                }
+            }
+            Msg::ArtPackages {
+                gen,
+                location,
+                repository,
+                result,
+            } => {
+                if gen != self.gen || !self.art_mode {
+                    return;
+                }
+                self.art_pending = false;
+                match result {
+                    Ok(packages) => {
+                        self.art_packages = packages;
+                        self.art_packages_state = ready_or_empty(&self.art_packages);
+                    }
+                    Err(e) => {
+                        self.art_packages_state = error_state(e.to_string());
+                    }
+                }
+                let _ = (location, repository);
+            }
+            Msg::ArtVersions {
+                gen,
+                result,
+                location,
+                repository,
+                package,
+            } => {
+                if gen != self.gen || !self.art_mode {
+                    return;
+                }
+                self.art_pending = false;
+                match result {
+                    Ok(load) => {
+                        self.art_versions = load.versions;
+                        self.art_versions_state = ready_or_empty(&self.art_versions);
+                        self.art_tag_time = Some(hhmmss(load.tag_time));
+                    }
+                    Err(e) => {
+                        self.art_versions_state = error_state(e.to_string());
+                    }
+                }
+                let _ = (location, repository, package);
             }
             Msg::Snapshot {
                 gen,

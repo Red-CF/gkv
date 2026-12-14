@@ -14,8 +14,11 @@ cluster resources or the local credentials.
 Under development. The current code implements the milestone plan
 through M4: the command contract with fixtures (`docs/COMMANDS.md`),
 the terminal shell, the process runner with gcloud and kubectl
-sources, the navigable route with pickers and refresh, and the
-relation tree with per-object events. See Status for the full list.
+sources, the navigable route with pickers and refresh, the relation tree with
+per-object events, and the Artifact Registry versions screen
+(repositories, packages and versions loaded on demand, tags joined by
+the API version reference, and the Pod-to-digest evidence labels).
+See Status for the full list.
 
 ## Why
 
@@ -60,6 +63,13 @@ gkv --context gke_x_y_z      # explicit kubectl context
 gkv --namespace production   # start filtered to one namespace
 gkv --timeout 10             # seconds per source process (default 30)
 ```
+
+Inside the app, `a` opens the Artifact Registry screen: repositories
+of the active gcloud project, then packages of the selected Docker
+repository, then versions with their tags and the number of observed
+Pods. `u` lists the evidence for the selected version (`DIGEST MATCH`
+when the runtime's imageID carries the digest). Repositories that are
+not Docker standard are listed with their mode and cannot be opened.
 
 The flags only choose what gkv reads inside its own invocation. They
 never run `use-context` or any other kubeconfig mutation.
