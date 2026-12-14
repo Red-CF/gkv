@@ -63,6 +63,24 @@ Real-cluster validation is explicitly pending and is a requirement
 for M7. Per-source timeouts in the runner must be short enough that an
 unreachable control plane does not freeze the TUI.
 
+## Implementation notes (M2)
+
+- `src/sources/process.rs` runs one command at a time with
+  `tokio::process::Command` (no shell), kills the child on timeout,
+  reads stdout and stderr concurrently (a full stdout drain before
+  stderr can deadlock a chatty child), caps stdout at 32 MiB and stderr
+  at 256 KiB, and treats exit != 0 as an error even when partial JSON is
+  present, which stays available for diagnosis.
+- `src/sources/gcloud.rs` builds arguments as separate values, so a
+  project id containing spaces, semicolons or quotes travels as one
+  argument; a recorded-argv integration test proves no shell
+  interpolation occurs.
+- `src/sources/kubectl.rs` runs `config current-context` and
+  `config get-contexts -o name` through the same runner.
+- Integration tests use fake bash binaries written into a tempdir, so
+  no test touches a real gcloud or kubectl install and no test performs
+  a write operation on anything outside its tempdir.
+
 ## Fixtures
 
 `tests/fixtures/*.json` are sanitized and synthetic. No real project

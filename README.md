@@ -1,5 +1,10 @@
 # gkv
 
+[![CI](https://github.com/Red-CF/gkv/actions/workflows/ci.yml/badge.svg)](https://github.com/Red-CF/gkv/actions/workflows/ci.yml)
+[![coverage](https://raw.githubusercontent.com/Red-CF/gkv/gh-pages/coverage.svg)](https://github.com/Red-CF/gkv/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/gkv.svg)](https://crates.io/crates/gkv)
+[![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Read-only TUI in Rust that bridges Google Cloud projects, GKE clusters,
 Kubernetes resources and Docker image versions in Artifact Registry.
 Project, context, namespace and the origin of every snapshot stay visible
@@ -7,8 +12,10 @@ while you navigate. It never modifies the kubeconfig, the active context,
 cluster resources or the local credentials.
 
 Under development. Implemented so far: the M0 command contract with
-fixtures (`docs/COMMANDS.md`) and the M1 terminal shell with static
-sample data. The data sources are not wired yet.
+fixtures (`docs/COMMANDS.md`), the M1 terminal shell with static sample
+data, and the M2 process runner plus the gcloud and kubectl sources
+with parsers and fake-binary tests. The TUI does not call those sources
+yet: the connection arrives with M3.
 
 ## Why
 
@@ -75,9 +82,16 @@ crashes.
 
 Status of the milestone plan (M0 contract, M1 shell, M2 processes and
 parsers, M3 navigable route, M4 tree and events, M5 Artifact Registry
-versions, M6 packaging, M7 real validation): M0 and M1 done, M2 next.
-Real-cluster validation is pending because the GKE control planes
+versions, M6 packaging, M7 real validation): M0, M1 and M2 done, M3
+next. Real-cluster validation is pending because the GKE control planes
 observed in the local kubeconfig were unreachable during the M0 session.
 
-Crates.io publication is planned but not done. The crate name and the
-GitHub repository name still need an availability review before that.
+## Crates.io
+
+The crate `gkv` on crates.io was first published by hand as an early
+demo of the terminal shell. That is the only manual release: publication
+of every later version lives in the `release` CI job, which runs on a
+merge to master with a version that is new to crates.io and never in a
+developer terminal. `gkv` 0.1.0 navigates with sample data and cannot
+load gcloud or kubectl output yet; the sources connect in the next
+versions.

@@ -1,17 +1,19 @@
 [package]
 name = "gkv"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "Read-only TUI bridging Google Cloud projects, GKE clusters and Artifact Registry image versions"
-license = "MIT OR Apache-2.0"
+description = "Read-only TUI bridging Google Cloud projects, GKE clusters and Artifact Registry image versions. Early demo: terminal shell only, data sources land in the next versions."
+license = "Apache-2.0"
 repository = "https://github.com/Red-CF/gkv"
+homepage = "https://github.com/Red-CF/gkv"
 keywords = ["kubernetes", "gke", "gcloud", "tui", "artifact-registry"]
 categories = ["command-line-utilities"]
+exclude = ["docs/", ".github/", "tests/"]
 
 [dependencies]
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "net", "io-util", "io-std"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
