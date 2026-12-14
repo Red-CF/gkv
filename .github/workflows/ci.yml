@@ -95,6 +95,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
+      - name: stage named binary
+        shell: bash
+        run: |
+          mkdir -p bins
+          EXT=$([ "$RUNNER_OS" = "Windows" ] && echo .exe || echo "")
+          cp "target/release/gkv$EXT" "bins/gkv-$RUNNER_OS-$RUNNER_ARCH$EXT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gkv-${{ runner.os }}
+          path: bins/
 
   version:
     # the merge gate: a PR that changes shippable code must bump the gkv
@@ -134,7 +144,68 @@ jobs:
             exit 1
           fi
 
-  # release/publish job intentionally absent: crates.io publication needs
-  # an explicit go and a CARGO_REGISTRY_TOKEN secret, plus license files.
-  # It will be copied from the baztet release job when publication is
-  # approved.
+  release:
+    # publication lives here, never in a developer terminal: `cargo
+    # publish` runs from this job only, on a merge to master with a
+    # version that is new to crates.io. Merges without a version bump do
+    # nothing and stay green.
+    needs: [test, build, coverage, lint, audit]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - id: decide
+        name: release only if this version is new to crates.io
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          KNOWN=""
+          for i in 1 2 3; do
+            KNOWN=$(curl -sfL -A "gkv-ci" "https://crates.io/api/v1/crates/gkv/versions" | jq -r --arg v "$V" '[.versions[].num | select(. == $v)] | length' 2>/dev/null) || true
+            [ -n "$KNOWN" ] && break
+            sleep 3
+          done
+          [ -n "$KNOWN" ] || { echo "::error::registry query failed after 3 tries — re-run the release job"; exit 1; }
+          if [ "$KNOWN" != "0" ]; then
+            echo "Already-released version $V: no publish (no-release merge)."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: require the registry token before touching anything
+        if: steps.decide.outputs.release == 'true'
+        run: |
+          if [ -z "${{ secrets.CARGO_REGISTRY_TOKEN }}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is not set in the repo secrets — add it so the release job can publish from CI"
+            exit 1
+          fi
+      - name: publish the crate
+        if: steps.decide.outputs.release == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          cargo publish --locked
+      - name: tag + GitHub release
+        if: steps.decide.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          git config user.name "Red-CF"
+          git config user.email "crojasfer31@gmail.com"
+          git tag "v$V"
+          git push origin "v$V"
+          gh release create "v$V" --generate-notes
+      - uses: actions/download-artifact@v8
+        if: steps.decide.outputs.release == 'true'
+        with:
+          path: bins
+          merge-multiple: true
+      - name: attach native binaries
+        if: steps.decide.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          gh release upload "v$V" bins/gkv-* --clobber

@@ -1,5 +1,10 @@
 # gkv
 
+[![CI](https://github.com/Red-CF/gkv/actions/workflows/ci.yml/badge.svg)](https://github.com/Red-CF/gkv/actions/workflows/ci.yml)
+[![coverage](https://raw.githubusercontent.com/Red-CF/gkv/gh-pages/coverage.svg)](https://github.com/Red-CF/gkv/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/gkv.svg)](https://crates.io/crates/gkv)
+[![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Read-only TUI in Rust that bridges Google Cloud projects, GKE clusters,
 Kubernetes resources and Docker image versions in Artifact Registry.
 Project, context, namespace and the origin of every snapshot stay visible
@@ -83,7 +88,10 @@ observed in the local kubeconfig were unreachable during the M0 session.
 
 ## Crates.io
 
-The crate `gkv` 0.1.0 on crates.io is an early demo snapshot of the
-terminal shell. It navigates with sample data and cannot load gcloud or
-kubectl output yet. Wait for the versions that connect the sources
-before using it for real work.
+The crate `gkv` on crates.io was first published by hand as an early
+demo of the terminal shell. That is the only manual release: publication
+of every later version lives in the `release` CI job, which runs on a
+merge to master with a version that is new to crates.io and never in a
+developer terminal. `gkv` 0.1.0 navigates with sample data and cannot
+load gcloud or kubectl output yet; the sources connect in the next
+versions.

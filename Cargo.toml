@@ -1,10 +1,11 @@
 [package]
 name = "gkv"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Read-only TUI bridging Google Cloud projects, GKE clusters and Artifact Registry image versions. Early demo: terminal shell only, data sources land in the next versions."
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/Red-CF/gkv"
+homepage = "https://github.com/Red-CF/gkv"
 keywords = ["kubernetes", "gke", "gcloud", "tui", "artifact-registry"]
 categories = ["command-line-utilities"]
 exclude = ["docs/", ".github/", "tests/"]
