@@ -81,5 +81,9 @@ versions, M6 packaging, M7 real validation): M0, M1 and M2 done, M3
 next. Real-cluster validation is pending because the GKE control planes
 observed in the local kubeconfig were unreachable during the M0 session.
 
-Crates.io publication is planned but not done. The crate name and the
-GitHub repository name still need an availability review before that.
+## Crates.io
+
+The crate `gkv` 0.1.0 on crates.io is an early demo snapshot of the
+terminal shell. It navigates with sample data and cannot load gcloud or
+kubectl output yet. Wait for the versions that connect the sources
+before using it for real work.
