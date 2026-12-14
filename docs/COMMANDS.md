@@ -52,7 +52,7 @@ Notes captured from real runs:
 | Namespaces    | `kubectl --context=<CTX> get namespaces -o json` | UNVALIDATED (network) |
 | Workloads     | `kubectl --context=<CTX> get deployments,replicasets,pods,services,ingresses,hpas --all-namespaces -o json` | UNVALIDATED (network) |
 | Nodes         | `kubectl --context=<CTX> get nodes -o json` | UNVALIDATED (network) |
-| Events        | `kubectl --context=<CTX> --namespace=<NS> get events --field-selector=involvedObject.uid=<UID> -o json` | UNVALIDATED (network) |
+| Events        | `kubectl --context=<CTX> --namespace=<NS> get events --field-selector=involvedObject.uid=<UID> -o json` | UNVALIDATED (network). Fixture: events.json |
 
 Network note captured from real runs: the GKE control-plane endpoints
 observed in the local kubeconfig are not reachable from this machine
@@ -82,6 +82,8 @@ unreachable control plane does not freeze the TUI.
   a write operation on anything outside its tempdir.
 
 ## Fixtures
+
+(M2-M3)
 
 `tests/fixtures/*.json` are sanitized and synthetic. No real project
 IDs, cluster names, hosts, certificates or tokens. Where this document
