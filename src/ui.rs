@@ -102,9 +102,15 @@ fn draw_resources(frame: &mut ratatui::Frame, area: Rect, app: &App) {
                 "{marker}{:<7} {:9} {:12} {:16} {}",
                 gkv::model::severity(r).label(),
                 r.kind,
-                // Los nombres que no caben se cortan en pantalla; el
-                // detalle guarda el nombre completo.
-                &r.name[..r.name.len().min(12)],
+                // Corte seguro en caracteres: los nombres K8s son ASCII,
+                // pero el corte por bytes rompería en UTF-8 ajeno.
+                {
+                    let mut cut = r.name.chars().count().min(12);
+                    while !r.name.is_char_boundary(r.name[..cut].len()) {
+                        cut -= 1;
+                    }
+                    &r.name[..cut]
+                },
                 r.namespace,
                 r.state
             )))

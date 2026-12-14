@@ -271,7 +271,6 @@ impl App {
                 self.current_project = Some(chosen);
                 self.clusters.clear();
                 self.clusters_state = loading();
-                self.picker = Some(PickerTarget::Project); // el detalle vuelve a normal
                 self.gen += 1;
                 self.pending_clusters = true;
                 let _ = self.requests.send(Request::Clusters {
@@ -328,6 +327,10 @@ impl App {
         }
         self.gen += 1;
         self.pending_snapshot = true;
+        // Un refresco invalida cualquier carga de eventos en vuelo: sin
+        // esto su respuesta tardía se descarta y el guard bloquea la
+        // siguiente carga para siempre.
+        self.pending_events = false;
         let _ = self.requests.send(Request::Snapshot {
             gen: self.gen,
             context,
@@ -429,11 +432,7 @@ impl App {
                 self.mode = Mode::Filter;
             }
             A::ShowHelp => self.mode = Mode::Help,
-            A::PickProject => {
-                if matches!(self.focus, Panel::Types | Panel::Resources | Panel::Detail) {
-                    self.open_picker(PickerTarget::Project);
-                }
-            }
+            A::PickProject => self.open_picker(PickerTarget::Project),
             A::PickContext => self.open_picker(PickerTarget::Context),
             A::PickNamespace => self.open_picker(PickerTarget::Namespace),
             A::Refresh => self.refresh_snapshot(),
