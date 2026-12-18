@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::model::{EventView, ResourceView};
 use crate::sources::{
     gcloud::{ArtifactPackage, ArtifactRepository, ArtifactTag, ArtifactVersion, Gcloud, Project},
-    kubectl::Kubectl,
+    kubectl::{self, Kubectl},
     SourceError,
 };
 
@@ -68,6 +68,18 @@ pub struct EventsLoad {
     pub time: SystemTime,
 }
 
+/// Una parte del snapshot llega sola, nada más terminar su llamada:
+/// la tabla pinta los workloads sin esperar nodos ni namespaces.
+#[derive(Debug)]
+pub enum SnapshotPart {
+    Namespaces(Result<Vec<String>, SourceError>),
+    Resources {
+        items: Result<Vec<ResourceView>, SourceError>,
+        time: SystemTime,
+    },
+    Nodes(Result<Vec<ResourceView>, SourceError>),
+}
+
 #[derive(Debug)]
 pub struct SnapshotLoad {
     pub namespaces: Result<Vec<String>, SourceError>,
@@ -79,7 +91,7 @@ pub struct SnapshotLoad {
 #[derive(Clone, Debug)]
 pub struct ContextsLoad {
     pub current: Option<String>,
-    pub list: Vec<String>,
+    pub identities: Vec<kubectl::ContextIdentity>,
 }
 
 #[derive(Debug)]
@@ -116,7 +128,7 @@ pub enum Msg {
     Snapshot {
         gen: Gen,
         context: String,
-        load: Result<SnapshotLoad, SourceError>,
+        part: SnapshotPart,
     },
     ArtRepos {
         gen: Gen,
@@ -226,11 +238,14 @@ async fn run(
         Request::Contexts { gen } => {
             let result = match kubectl {
                 Some(k) => {
-                    let list = k.contexts().await;
-                    match list {
-                        Ok(list) => {
+                    let identities = k.context_identities().await;
+                    match identities {
+                        Ok(ids) => {
                             let current = k.current_context().await.ok();
-                            Ok(ContextsLoad { current, list })
+                            Ok(ContextsLoad {
+                                current,
+                                identities: ids,
+                            })
                         }
                         Err(e) => Err(e),
                     }
@@ -309,21 +324,54 @@ async fn run(
             });
         }
         Request::Snapshot { gen, context } => {
-            let load = match kubectl {
-                Some(k) => {
-                    let namespaces = k.namespaces(&context).await;
-                    let resources = k.resources(&context).await;
-                    let nodes = k.nodes(&context).await;
-                    Ok(SnapshotLoad {
-                        namespaces,
-                        resources,
-                        nodes,
+            let Some(k) = kubectl else {
+                let _ = tx.send(Msg::Snapshot {
+                    gen,
+                    context: context.clone(),
+                    part: SnapshotPart::Resources {
+                        items: Err(unavailable()),
                         time: SystemTime::now(),
-                    })
-                }
-                None => Err(unavailable()),
+                    },
+                });
+                return;
             };
-            let _ = tx.send(Msg::Snapshot { gen, context, load });
+            // Tres llamadas concurrentes del mismo kubectl. Cada una
+            // envía su parte al terminar: el worker queda libre para la
+            // siguiente petición y la UI recibe datos por partes.
+            let tx_ns = tx.clone();
+            let tx_res = tx.clone();
+            let tx_nodes = tx.clone();
+            let ctx_ns = context.clone();
+            let ctx_res = context.clone();
+            let ctx_nodes = context.clone();
+            let k_ns = k.clone();
+            let k_res = k.clone();
+            let k_nodes = k.clone();
+            tokio::spawn(async move {
+                let ns = k_ns.namespaces(&ctx_ns).await;
+                let _ = tx_ns.send(Msg::Snapshot {
+                    gen,
+                    context: ctx_ns,
+                    part: SnapshotPart::Namespaces(ns),
+                });
+            });
+            tokio::spawn(async move {
+                let res = k_res.resources(&ctx_res).await;
+                let time = SystemTime::now();
+                let _ = tx_res.send(Msg::Snapshot {
+                    gen,
+                    context: ctx_res,
+                    part: SnapshotPart::Resources { items: res, time },
+                });
+            });
+            tokio::spawn(async move {
+                let nodes = k_nodes.nodes(&ctx_nodes).await;
+                let _ = tx_nodes.send(Msg::Snapshot {
+                    gen,
+                    context: ctx_nodes,
+                    part: SnapshotPart::Nodes(nodes),
+                });
+            });
         }
     }
 }
