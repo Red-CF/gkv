@@ -109,5 +109,9 @@ fn limite_de_stdout_32mib_documentado() {
         "MAX_STDOUT:           {} MiB",
         process::MAX_STDOUT / (1024 * 1024)
     );
-    assert!(process::MAX_STDOUT >= 32 * 1024 * 1024);
+    // El dato es el documento del tope; una violación del mínimo debe
+    // fallar sin que clippy la trate como assert de constante.
+    if process::MAX_STDOUT < 32 * 1024 * 1024 {
+        panic!("el tope de stdout bajó por debajo de 32 MiB");
+    }
 }
