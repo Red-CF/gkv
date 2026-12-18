@@ -203,3 +203,67 @@ fn parse_kinds(stdout: &str, kinds: &[&str]) -> Option<Vec<ResourceView>> {
             .collect(),
     )
 }
+
+/// Lo que kubectl ya sabe de un contexto **sin llamar al control
+/// plane**: nombre, clúster y namespace por defecto. La tabla de
+/// `config get-contexts` no transporta certificados ni tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextIdentity {
+    pub name: String,
+    pub cluster: String,
+    pub namespace: Option<String>,
+}
+
+impl ContextIdentity {
+    /// El nombre de contexto de GKE tiene forma
+    /// `gke_PROJECT_LOCATION_CLUSTER`: los tres trozos se infieren y se
+    /// etiquetan como inferidos en la interfaz, nunca como verificados.
+    pub fn gke_parts(&self) -> Option<(String, String, String)> {
+        let rest = self.cluster.strip_prefix("gke_")?;
+        let mut pieces = rest.splitn(3, '_');
+        Some((
+            pieces.next()?.to_string(),
+            pieces.next()?.to_string(),
+            pieces.next()?.to_string(),
+        ))
+    }
+}
+
+/// Parse de la tabla `kubectl config get-contexts`: cinco columnas
+/// separadas por espacios; los nombres de GKE no llevan espacios, la
+/// última puede venir vacía. La marca `*` señala el contexto activo.
+pub fn context_identity_table(stdout: &str) -> Vec<ContextIdentity> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            match fields.len() {
+                5 => Some(ContextIdentity {
+                    name: fields[1].to_string(),
+                    cluster: fields[2].to_string(),
+                    namespace: (!fields[4].is_empty()).then(|| fields[4].to_string()),
+                }),
+                4 => Some(ContextIdentity {
+                    name: fields[1].to_string(),
+                    cluster: fields[2].to_string(),
+                    namespace: None,
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+impl Kubectl {
+    /// Contextos con su identidad: `config get-contexts` en formato
+    /// tabla. Solo lectura de kubeconfig, sin `--raw` ni credenciales.
+    pub async fn context_identities(&self) -> Result<Vec<ContextIdentity>, SourceError> {
+        let out = self
+            .run(
+                &["config".to_string(), "get-contexts".to_string()],
+                "kubectl contexts",
+            )
+            .await?;
+        Ok(context_identity_table(&out.stdout))
+    }
+}

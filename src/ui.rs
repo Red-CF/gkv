@@ -66,6 +66,22 @@ fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         namespace,
         app.snapshot_time.as_deref().unwrap_or("-")
     );
+    if let Some(identity) = app.context_identity.as_ref() {
+        match identity.gke_parts() {
+            Some((ctx_project, location, cluster)) => head.push_str(&format!(
+                " · clúster {} (inferida) · proyecto ctx {} (inferida) · ubicación {} (inferida) · ns default {}",
+                cluster,
+                ctx_project,
+                location,
+                identity.namespace.as_deref().unwrap_or("-")
+            )),
+            None => head.push_str(&format!(
+                " · clúster {} (inferida) · ns default {}",
+                identity.cluster,
+                identity.namespace.as_deref().unwrap_or("-")
+            )),
+        }
+    }
     if app.projects_partial {
         head.push_str(" · proyectos: parcial (limit)");
     }
@@ -523,7 +539,19 @@ fn draw_picker(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         _ => {
             for (i, item) in app.picker_items.iter().enumerate() {
                 let marker = if i == app.picker_sel { "> " } else { "  " };
-                lines.push(Line::from(format!("{marker}{}", item)));
+                let detail = if target == PickerTarget::Context {
+                    app.identities()
+                        .iter()
+                        .find(|c| &c.name == item)
+                        .map(|c| match &c.namespace {
+                            Some(ns) => format!(" · clúster {} · ns {}", c.cluster, ns),
+                            None => format!(" · clúster {}", c.cluster),
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                lines.push(Line::from(format!("{marker}{}{}", item, detail)));
             }
         }
     }

@@ -109,6 +109,29 @@ never run `use-context` or any other kubeconfig mutation.
   validated. Shapes marked UNVALIDATED must not be trusted for parsing
   decisions until a real authorized response is captured.
 
+## Rendimiento (medición propia, 2026-12-19)
+
+El coste interno de gkv frente a inventarios grandes se mide con
+`cargo test --test perf -- --nocapture`; separa las tres fases del
+plan (proceso, parse, render):
+
+| Fase (20.000 Pods sintéticos, 7 MiB de JSON) | Tiempo |
+|---|---|
+| Parse JSON completo | 308 ms |
+| Mapeo a ResourceView (partial structs) | 100 ms |
+| Conteo para el panel de Tipos | 6 ms |
+| Ciclo runner (spawn + salida acotada), por llamada | 11 ms |
+| Tope de stdout por fuente | 32 MiB |
+
+La lentitud que se percibe no viene de esa pipeline: viene de esperar
+el control plane. Si el clúster no es alcanzable, cada llamada kubectl
+consume su `--timeout` por fuente antes de fallar con un estado de
+error visible, y la identidad del contexto (clúster, proyecto GCP,
+ubicación, namespace por defecto) se muestra en la cabecera de forma
+instantánea: se lee de `kubectl config get-contexts`, que no toca la
+red. Los nombres `gke_PROYECTO_UBICACIÓN_CLÚSTER` se presentan como
+inferred, no verificados.
+
 ## Development
 
 ```sh

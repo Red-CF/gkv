@@ -1,6 +1,7 @@
 use gkv::loader::{Msg, Request, SnapshotPart};
 use gkv::model::{EventView, LoadState, ResourceView};
 use gkv::sources::gcloud::{ArtifactPackage, ArtifactRepository, ArtifactVersion};
+use gkv::sources::kubectl::ContextIdentity;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::keys::{Action, Mode};
@@ -114,8 +115,12 @@ pub struct App {
     pub clusters_state: SourceState,
 
     pub context: Option<String>,
-    pub contexts: Vec<String>,
+    pub contexts: Vec<ContextIdentity>,
     pub contexts_state: SourceState,
+    /// Identidad del contexto activo, inferida del kubeconfig SIN red:
+    /// proyecto/ubicación/clúster de la forma gke_* más el namespace
+    /// por defecto. Visible incluso con el control plane inalcanzable.
+    pub context_identity: Option<ContextIdentity>,
     pub namespaces: Vec<String>,
     pub namespaces_state: SourceState,
 
@@ -182,6 +187,7 @@ impl App {
             context: None,
             contexts: Vec::new(),
             contexts_state: SourceState::default(),
+            context_identity: None,
             namespaces: Vec::new(),
             namespaces_state: SourceState::default(),
             resources: Vec::new(),
@@ -319,6 +325,7 @@ impl App {
                 });
             }
             PickerTarget::Context => {
+                self.context_identity = self.identities().into_iter().find(|i| i.name == chosen);
                 self.apply_context(chosen);
             }
             PickerTarget::Namespace => {
@@ -407,9 +414,17 @@ impl App {
     pub fn picker_list(&self, target: PickerTarget) -> Vec<String> {
         match target {
             PickerTarget::Project => self.projects.clone(),
-            PickerTarget::Context => self.contexts.clone(),
+            PickerTarget::Context => self
+                .identities()
+                .into_iter()
+                .map(|i| i.name.clone())
+                .collect(),
             PickerTarget::Namespace => self.namespaces.clone(),
         }
+    }
+
+    pub fn identities(&self) -> Vec<ContextIdentity> {
+        self.contexts.clone()
     }
 
     fn dispatch_normal(&mut self, action: Action) {
@@ -741,22 +756,28 @@ impl App {
                 self.pending_contexts = false;
                 match result {
                     Ok(load) => {
-                        self.contexts = load.list;
+                        self.contexts = load.identities;
                         self.contexts_state = ready_or_empty(&self.contexts);
                         if self.context.is_none() {
                             let initial = load
                                 .current
                                 .filter(|c| !c.is_empty())
-                                .or_else(|| self.contexts.first().cloned());
+                                .or_else(|| self.contexts.first().map(|c| c.name.clone()));
                             if let Some(c) = initial {
                                 let gen = self.gen;
                                 self.context = Some(c.clone());
+                                self.context_identity =
+                                    self.identities().into_iter().find(|i| i.name == c);
                                 self.pending_snapshot = true;
                                 let _ = self.requests.send(Request::Snapshot { gen, context: c });
                             }
                         }
                         if self.picker == Some(PickerTarget::Context) {
-                            self.picker_items = self.contexts.clone();
+                            self.picker_items = self
+                                .identities()
+                                .into_iter()
+                                .map(|c| c.name.clone())
+                                .collect();
                         }
                     }
                     Err(e) => {
@@ -1077,7 +1098,11 @@ mod msg_tests {
             gen,
             result: Ok(ContextsLoad {
                 current: Some("ctx-demo".to_string()),
-                list: vec!["ctx-demo".to_string(), "b".to_string()],
+                identities: vec![ContextIdentity {
+                    name: "ctx-demo".to_string(),
+                    cluster: "gke_p1_europa_c1".to_string(),
+                    namespace: Some("default".to_string()),
+                }],
             }),
         });
         assert_eq!(app.context.as_deref(), Some("ctx-demo"));

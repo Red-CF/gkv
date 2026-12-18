@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::model::{EventView, ResourceView};
 use crate::sources::{
     gcloud::{ArtifactPackage, ArtifactRepository, ArtifactTag, ArtifactVersion, Gcloud, Project},
-    kubectl::Kubectl,
+    kubectl::{self, Kubectl},
     SourceError,
 };
 
@@ -91,7 +91,7 @@ pub struct SnapshotLoad {
 #[derive(Clone, Debug)]
 pub struct ContextsLoad {
     pub current: Option<String>,
-    pub list: Vec<String>,
+    pub identities: Vec<kubectl::ContextIdentity>,
 }
 
 #[derive(Debug)]
@@ -238,11 +238,14 @@ async fn run(
         Request::Contexts { gen } => {
             let result = match kubectl {
                 Some(k) => {
-                    let list = k.contexts().await;
-                    match list {
-                        Ok(list) => {
+                    let identities = k.context_identities().await;
+                    match identities {
+                        Ok(ids) => {
                             let current = k.current_context().await.ok();
-                            Ok(ContextsLoad { current, list })
+                            Ok(ContextsLoad {
+                                current,
+                                identities: ids,
+                            })
                         }
                         Err(e) => Err(e),
                     }
