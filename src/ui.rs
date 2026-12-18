@@ -80,12 +80,33 @@ fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 fn draw_types(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    // Conteo por kind sobre el snapshot cargado: la columna deja de ser
+    // adorno y pasa a interactuar con filtrado y conteo.
+    let counts: std::collections::HashMap<&str, usize> = app
+        .resources
+        .iter()
+        .filter(|r| app.ns_filter.as_deref().is_none_or(|ns| r.namespace == ns))
+        .fold(std::collections::HashMap::new(), |mut acc, r| {
+            let display = match r.raw_kind.as_str() {
+                "HorizontalPodAutoscaler" => "HPA",
+                other => other,
+            };
+            *acc.entry(display).or_insert(0) += 1;
+            acc
+        });
     let items: Vec<ListItem> = crate::app::KINDS
         .iter()
         .enumerate()
-        .map(|(i, (label, _))| {
+        .map(|(i, (label, target))| {
             let marker = if i == app.types_sel { "> " } else { "  " };
-            ListItem::new(Line::from(format!("{marker}{label}")))
+            let count = match target {
+                Some(kind) => match counts.get(*kind) {
+                    Some(n) => format!("{:4}", n),
+                    None => format!("{:4}", 0),
+                },
+                None => format!("{:4}", app.resources.len()),
+            };
+            ListItem::new(Line::from(format!("{marker}{label} · {count}")))
         })
         .collect();
     let list = List::new(items).block(

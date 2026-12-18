@@ -19,6 +19,7 @@ use super::SourceError;
 /// `set-context` ni `get-credentials`. Los métodos son bloqueantes a
 /// propósito: solo el hilo del loader los llama, y ahí bloquear es el
 /// comportamiento deseado (gcloud secuencial, un comando a la vez).
+#[derive(Clone)]
 pub struct Kubectl {
     pub bin: String,
     pub timeout: Duration,

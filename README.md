@@ -88,6 +88,7 @@ never run `use-context` or any other kubeconfig mutation.
 |-----|--------|
 | `j/k`, arrows, PgUp/PgDn, Home/End | Move the selection |
 | `Tab` / `Shift-Tab` | Next / previous panel |
+| `j/k` with the types panel focused | Move the type cursor; `Enter` filters by that kind |
 | `p` / `c` / `n` | Choose project / context / namespace |
 | `t` / `e` | Tree of relations / events of the selection |
 | `/` | Open the filter. `Enter` applies it, `Esc` cancels |

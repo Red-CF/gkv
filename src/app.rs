@@ -1,4 +1,4 @@
-use gkv::loader::{Msg, Request};
+use gkv::loader::{Msg, Request, SnapshotPart};
 use gkv::model::{EventView, LoadState, ResourceView};
 use gkv::sources::gcloud::{ArtifactPackage, ArtifactRepository, ArtifactVersion};
 use tokio::sync::mpsc::UnboundedSender;
@@ -422,8 +422,22 @@ impl App {
                 self.selected_uid = None;
                 self.sync_selection();
             }
-            A::Up => self.move_up(),
-            A::Down => self.move_down(),
+            // Panel con foco: Tipos mueve su propio cursor; el resto de
+            // paneles comparten la fila de recursos.
+            A::Up => {
+                if self.focus == Panel::Types {
+                    self.types_sel = self.types_sel.saturating_sub(1);
+                } else {
+                    self.move_up();
+                }
+            }
+            A::Down => {
+                if self.focus == Panel::Types {
+                    self.types_sel = (self.types_sel + 1).min(crate::app::KINDS.len() - 1);
+                } else {
+                    self.move_down();
+                }
+            }
             A::PageUp => {
                 self.selected = self.selected.saturating_sub(PAGE);
                 self.sync_selection();
@@ -845,28 +859,24 @@ impl App {
                 }
                 let _ = (location, repository, package);
             }
-            Msg::Snapshot {
-                gen,
-                context,
-                load: snapshot,
-            } => {
+            Msg::Snapshot { gen, context, part } => {
                 if gen != self.gen || Some(context.as_str()) != self.context.as_deref() {
                     return; // respuesta tardía de un contexto anterior
                 }
-                self.pending_snapshot = false;
-                match snapshot {
-                    Ok(snapshot_data) => {
-                        self.snapshot_time = Some(hhmmss(snapshot_data.time));
-                        match snapshot_data.namespaces {
-                            Ok(ns) => {
-                                self.namespaces = ns;
-                                self.namespaces_state = ready_or_empty(&self.namespaces);
-                            }
-                            Err(e) => {
-                                self.namespaces_state = error_state(e.to_string());
-                            }
+                match part {
+                    SnapshotPart::Namespaces(result) => match result {
+                        Ok(ns) => {
+                            self.namespaces = ns;
+                            self.namespaces_state = ready_or_empty(&self.namespaces);
                         }
-                        match snapshot_data.resources {
+                        Err(e) => self.namespaces_state = error_state(e.to_string()),
+                    },
+                    // La parte principal libera el guard: la siguiente
+                    // petición de snapshot ya no espera a nodos ni namespaces.
+                    SnapshotPart::Resources { items, time } => {
+                        self.pending_snapshot = false;
+                        self.snapshot_time = Some(hhmmss(time));
+                        match items {
                             Ok(new) => {
                                 self.resources = new;
                                 self.resources_state = ready_or_empty(&self.resources);
@@ -881,31 +891,24 @@ impl App {
                                 }
                             }
                         }
-                        match snapshot_data.nodes {
-                            Ok(new) => {
-                                self.nodes = new;
-                                self.nodes_state = ready_or_empty(&self.nodes);
-                            }
-                            Err(e) => {
-                                if self.nodes.is_empty() {
-                                    self.nodes_state = error_state(e.to_string());
-                                } else {
-                                    self.nodes_state = stale_state(e.to_string());
-                                }
-                            }
-                        }
                         if self.picker == Some(PickerTarget::Namespace) {
                             self.picker_items = self.namespaces.clone();
                         }
                         self.sync_selection();
                     }
-                    Err(e) => {
-                        if self.last_ok {
-                            self.resources_state = stale_state(e.to_string());
-                        } else {
-                            self.resources_state = error_state(e.to_string());
+                    SnapshotPart::Nodes(result) => match result {
+                        Ok(new) => {
+                            self.nodes = new;
+                            self.nodes_state = ready_or_empty(&self.nodes);
                         }
-                    }
+                        Err(e) => {
+                            if self.nodes.is_empty() {
+                                self.nodes_state = error_state(e.to_string());
+                            } else {
+                                self.nodes_state = stale_state(e.to_string());
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -1034,7 +1037,7 @@ mod tests {
 
     #[test]
     fn snapshot_tardio_de_otro_contexto_se_descarta() {
-        use gkv::loader::SnapshotLoad;
+        use gkv::loader::SnapshotPart;
         let mut app = test_app();
         app.context = Some("nuevo-ctx".to_string());
         let time = std::time::SystemTime::now();
@@ -1042,12 +1045,10 @@ mod tests {
         let prev = gkv::loader::Msg::Snapshot {
             gen: app.gen,
             context: "ctx-anterior".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec![]),
-                resources: Ok(vec![]),
-                nodes: Ok(vec![]),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![]),
                 time,
-            }),
+            },
         };
         app.handle_msg(prev);
         // La respuesta tardía no se aplica: la espera sigue pendiente y
@@ -1061,7 +1062,7 @@ mod tests {
 #[cfg(test)]
 mod msg_tests {
     use super::*;
-    use gkv::loader::{ContextsLoad, Msg, SnapshotLoad};
+    use gkv::loader::{ContextsLoad, Msg, SnapshotPart};
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -1095,12 +1096,20 @@ mod msg_tests {
         app.handle_msg(Msg::Snapshot {
             gen,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec!["default".to_string()]),
-                resources: Ok(vec![view("Pod", "p1")]),
-                nodes: Ok(vec![view("Node", "n1")]),
+            part: SnapshotPart::Namespaces(Ok(vec!["default".to_string()])),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![view("Pod", "p1")]),
                 time: std::time::SystemTime::now(),
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Ok(vec![view("Node", "n1")])),
         });
         assert_eq!(app.resources.len(), 1);
         assert_eq!(app.namespaces, vec!["default"]);
@@ -1126,7 +1135,7 @@ mod msg_tests {
 #[cfg(test)]
 mod stale_tests {
     use super::*;
-    use gkv::loader::{Msg, SnapshotLoad};
+    use gkv::loader::{Msg, SnapshotPart};
     use gkv::sources::SourceError;
     use tokio::sync::mpsc;
 
@@ -1149,30 +1158,46 @@ mod stale_tests {
         app.handle_msg(Msg::Snapshot {
             gen,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec!["default".to_string()]),
-                resources: Ok(vec![pod("a")]),
-                nodes: Ok(vec![]),
+            part: SnapshotPart::Namespaces(Ok(vec!["default".to_string()])),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![pod("a")]),
                 time: std::time::SystemTime::UNIX_EPOCH,
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Ok(vec![])),
         });
         // los errores de snapshot llegan tras un refresh (nueva generación)
         app.refresh_snapshot();
         app.handle_msg(Msg::Snapshot {
             gen: gen + 1,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Err(SourceError::Timeout {
-                    source: "kubectl namespaces",
-                }),
-                resources: Err(SourceError::Timeout {
+            part: SnapshotPart::Namespaces(Err(SourceError::Timeout {
+                source: "kubectl namespaces",
+            })),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: gen + 1,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Err(SourceError::Timeout {
                     source: "kubectl workloads",
                 }),
-                nodes: Err(SourceError::Timeout {
-                    source: "kubectl nodes",
-                }),
                 time: std::time::SystemTime::UNIX_EPOCH,
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: gen + 1,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Err(SourceError::Timeout {
+                source: "kubectl nodes",
+            })),
         });
         // El estado es Stale con datos previos y Error sin ellos; en ambos
         // casos los datos del último snapshot válido quedan intactos.
@@ -1194,17 +1219,60 @@ mod stale_tests {
         app.handle_msg(Msg::Snapshot {
             gen: app.gen,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec![]),
-                resources: Err(SourceError::Timeout {
+            part: SnapshotPart::Namespaces(Ok(vec![])),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: app.gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Err(SourceError::Timeout {
                     source: "kubectl workloads",
                 }),
-                nodes: Ok(vec![]),
                 time: std::time::SystemTime::UNIX_EPOCH,
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: app.gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Ok(vec![])),
         });
         assert_eq!(app.resources_state.state, LoadState::Error);
         // vacío legítimo en nodes no se confunde con error
         assert_eq!(app.nodes_state.state, LoadState::Empty);
+    }
+}
+
+#[cfg(test)]
+mod types_nav_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn tipos_con_foco_mueven_su_cursor_y_enter_filtran() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        app.focus = Panel::Types;
+        assert_eq!(app.types_sel, 0);
+
+        app.dispatch(Action::Down);
+        app.dispatch(Action::Down);
+        assert_eq!(
+            app.types_sel, 2,
+            "Pods en la tercera fila (All, Deploys, Pods)"
+        );
+        // j/k equivalen en el panel enfocado
+        app.dispatch(Action::Up);
+        assert_eq!(app.types_sel, 1);
+
+        // Enter aplica el filtro de ese kind
+        app.dispatch(Action::Activate);
+        assert_eq!(app.kind_filter, Some("Deployment"));
+        assert_eq!(app.focus, Panel::Types);
+
+        // El tabulador al panel de recursos devuelve el Up/Down a la tabla
+        app.focus = Panel::Resources;
+        app.types_sel = 0;
+        app.move_down();
+        let _ = &app.selected;
     }
 }

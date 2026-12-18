@@ -83,7 +83,10 @@ unreachable control plane does not freeze the TUI.
 
 ## Fixtures
 
-(M2-M5)
+(M2-M5). The M7 UI rework changed the loader protocol: each snapshot
+part (namespaces, workloads, nodes) travels as its own message, so
+the three concurrent kubectl calls paint as they finish instead of
+waiting for the slowest one.
 
 `tests/fixtures/*.json` are sanitized and synthetic. No real project
 IDs, cluster names, hosts, certificates or tokens. Where this document
