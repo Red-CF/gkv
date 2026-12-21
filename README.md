@@ -67,8 +67,8 @@ gkv                          # uses the active gcloud project,
                              # the current kubectl context, all namespaces
 gkv --project my-project     # explicit Google Cloud project
 gkv --context gke_x_y_z      # explicit kubectl context
-gkv --namespace production   # start filtered to one namespace
-gkv --timeout 10             # seconds per source process (default 30)
+gkv --namespace production   # read only that namespace
+gkv --timeout 10             # seconds per source process (default 15)
 gkv --refresh 30             # auto-refresh every 30 s; 0 disables it
 ```
 
@@ -109,28 +109,43 @@ never run `use-context` or any other kubeconfig mutation.
   validated. Shapes marked UNVALIDATED must not be trusted for parsing
   decisions until a real authorized response is captured.
 
-## Rendimiento (medición propia, 2026-12-19)
+## Scope and performance
 
-El coste interno de gkv frente a inventarios grandes se mide con
-`cargo test --test perf -- --nocapture`; separa las tres fases del
-plan (proceso, parse, render):
+gkv reads one namespace at a time. The first snapshot uses the
+namespace that your kubeconfig already assigns to the current context
+(or `default`, as kubectl does), `--namespace` overrides it, and `n`
+switches it, which triggers a new read scoped to the new namespace.
+Reading every namespace of the cluster happens only when you pick
+`(todos los namespaces)` in the namespace picker. This keeps the
+responses small on shared clusters, and it also works when your RBAC
+role only covers your own namespaces: cluster-wide reads such as
+`get namespaces` may be forbidden, and then the picker falls back to
+the namespaces your kubeconfig lists for the same cluster.
 
-| Fase (20.000 Pods sintéticos, 7 MiB de JSON) | Tiempo |
+The identity of the current context (cluster, GKE project, location
+and default namespace) comes from `kubectl config get-contexts`, which
+touches no network and carries no credentials. It shows up in the
+header before any cluster call answers. The parts derived from the
+`gke_PROJECT_LOCATION_CLUSTER` naming are labelled as inferred.
+
+`cargo test --test perf -- --nocapture` measures the internal cost of
+the pipeline. The suite uses 20,000 synthetic pods on purpose: that is
+the worst case of the explicit all-namespaces read, not the normal
+scoped one. Numbers from 2026-12-19 on the development machine:
+
+| Phase (20,000 synthetic pods, 7 MiB of JSON) | Time |
 |---|---|
-| Parse JSON completo | 308 ms |
-| Mapeo a ResourceView (partial structs) | 100 ms |
-| Conteo para el panel de Tipos | 6 ms |
-| Ciclo runner (spawn + salida acotada), por llamada | 11 ms |
-| Tope de stdout por fuente | 32 MiB |
+| Parse the JSON list | 308 ms |
+| Map items to partial resource views | 100 ms |
+| Count resources for the types panel | 6 ms |
+| One runner cycle (spawn and bounded read) | 11 ms |
+| Stdout cap per source | 32 MiB |
 
-La lentitud que se percibe no viene de esa pipeline: viene de esperar
-el control plane. Si el clúster no es alcanzable, cada llamada kubectl
-consume su `--timeout` por fuente antes de fallar con un estado de
-error visible, y la identidad del contexto (clúster, proyecto GCP,
-ubicación, namespace por defecto) se muestra en la cabecera de forma
-instantánea: se lee de `kubectl config get-contexts`, que no toca la
-red. Los nombres `gke_PROYECTO_UBICACIÓN_CLÚSTER` se presentan como
-inferred, no verificados.
+When the app feels slow, the wait is almost always the control plane:
+an unreachable cluster makes each kubectl call spend its `--timeout`
+before it fails with a visible error, and an expired gcloud token
+fails right away with a message that asks you to run
+`gcloud auth login`.
 
 ## Development
 

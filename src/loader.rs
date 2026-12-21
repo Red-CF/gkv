@@ -33,9 +33,11 @@ pub enum Request {
     },
     /// Un snapshot completo del contexto: namespaces, workloads y nodes.
     /// Cada parte lleva su propio resultado; un fallo no borra las demás.
+    /// `namespace: None` pide todo el clúster; solo con elección explícita.
     Snapshot {
         gen: Gen,
         context: String,
+        namespace: Option<String>,
     },
     /// Eventos bajo demanda: solo para el objeto seleccionado.
     Events {
@@ -323,7 +325,11 @@ async fn run(
                 result,
             });
         }
-        Request::Snapshot { gen, context } => {
+        Request::Snapshot {
+            gen,
+            context,
+            namespace,
+        } => {
             let Some(k) = kubectl else {
                 let _ = tx.send(Msg::Snapshot {
                     gen,
@@ -356,7 +362,7 @@ async fn run(
                 });
             });
             tokio::spawn(async move {
-                let res = k_res.resources(&ctx_res).await;
+                let res = k_res.resources(&ctx_res, namespace.as_deref()).await;
                 let time = SystemTime::now();
                 let _ = tx_res.send(Msg::Snapshot {
                     gen,

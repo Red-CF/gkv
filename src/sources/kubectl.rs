@@ -78,11 +78,21 @@ impl Kubectl {
         })
     }
 
-    pub async fn resources(&self, context: &str) -> Result<Vec<ResourceView>, SourceError> {
+    /// Workloads de un namespace (`--namespace`), o de todo el clúster
+    /// solo cuando se pide explícitamente con `None`.
+    pub async fn resources(
+        &self,
+        context: &str,
+        namespace: Option<&str>,
+    ) -> Result<Vec<ResourceView>, SourceError> {
+        let scope = match namespace {
+            Some(ns) => format!("--namespace={ns}"),
+            None => "--all-namespaces".to_string(),
+        };
         let stdout = self
             .get(
                 &["deployments,replicasets,pods,services,ingresses,hpas"],
-                &["--all-namespaces", "-o", "json"],
+                &[scope.as_str(), "-o", "json"],
                 context,
                 "kubectl workloads",
             )

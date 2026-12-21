@@ -50,7 +50,7 @@ Notes captured from real runs:
 | Current context | `kubectl config current-context` | VALIDATED |
 | Contexts      | `kubectl config get-contexts -o name` | VALIDATED |
 | Namespaces    | `kubectl --context=<CTX> get namespaces -o json` | UNVALIDATED (network) |
-| Workloads     | `kubectl --context=<CTX> get deployments,replicasets,pods,services,ingresses,hpas --all-namespaces -o json` | UNVALIDATED (network) |
+| Workloads     | `kubectl --context=<CTX> get deployments,replicasets,pods,services,ingresses,hpas --namespace=<NS> -o json`. `--all-namespaces` replaces `--namespace` only after an explicit "(todos los namespaces)" choice. | UNVALIDATED (network) |
 | Nodes         | `kubectl --context=<CTX> get nodes -o json` | UNVALIDATED (network) |
 | Events        | `kubectl --context=<CTX> --namespace=<NS> get events --field-selector=involvedObject.uid=<UID> -o json` | UNVALIDATED (network). Fixture: events.json |
 
@@ -102,3 +102,20 @@ public API examples and may still change.
 - JSON parse failure.
 - Non-JSON output followed by exit 0 with stderr set.
 - Empty result list (present and not an error).
+
+## Namespace scope and failure classes (M7)
+
+- Workloads are read for one namespace: the context's kubeconfig
+  namespace by default, `default` when the context has none, the
+  `--namespace` flag when given, or the namespace picked with `n`.
+  Changing the namespace issues a new scoped read.
+- `get namespaces` and `get nodes` are cluster-scoped. A namespace-only
+  RBAC role gets `Forbidden` for them; the app shows that per source and
+  the namespace picker falls back to the namespaces the kubeconfig
+  assigns to contexts of the same cluster.
+- `Forbidden` maps to the permission-denied state. The GKE credential
+  plugin error `Reauthentication failed` (expired gcloud token) maps to
+  its own state that asks for `gcloud auth login`.
+- Context identity comes from the table output of
+  `kubectl config get-contexts` (name, cluster, namespace). It needs no
+  network and no `--raw`.
