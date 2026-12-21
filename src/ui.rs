@@ -8,7 +8,7 @@ use gkv::sources::gcloud::ArtifactVersion;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 fn border_style(focused: bool) -> Style {
     if focused {
@@ -24,8 +24,10 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     // Alinear selección y filas antes de dibujar: UID sobrevive refresh.
     app.sync_selection();
     let area = frame.area();
+    // Dos líneas de cabecera: la identidad del clúster no cabe en una
+    // sola en un terminal normal y quedaba cortada fuera de pantalla.
     let vertical = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Min(6),
         Constraint::Length(1),
     ])
@@ -56,36 +58,72 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App) {
 }
 
 fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &App) {
-    let project = app.current_project.as_deref().unwrap_or("-");
     let context = app.context.as_deref().unwrap_or("-");
     let namespace = app.ns_filter.as_deref().unwrap_or("todos");
-    let mut head = format!(
-        " GKV · proyecto: {} · contexto: {} · namespace: {} · snapshot: {}",
-        project,
-        context,
-        namespace,
+    let gke = app.context_identity.as_ref().and_then(|i| i.gke_parts());
+    let cluster = match (&gke, app.context_identity.as_ref()) {
+        (Some((_, _, cluster)), _) => format!("{cluster} (inferido)"),
+        (None, Some(identity)) => identity.cluster.clone(),
+        (None, None) => "-".to_string(),
+    };
+    // Línea 1: dónde estás mirando ahora mismo.
+    let mut first = format!(
+        " GKV · contexto: {context} · clúster: {cluster} · namespace: {namespace} · snapshot: {}",
         app.snapshot_time.as_deref().unwrap_or("-")
     );
-    if app.projects_partial {
-        head.push_str(" · proyectos: parcial (limit)");
+    if let Some(f) = app.filter.as_deref() {
+        first.push_str(&format!(" · filtro: {f}"));
     }
-    let applied = app.filter.as_deref().map(|f| format!(" · filtro: {}", f));
-    if let Some(extra) = applied {
-        head.push_str(&extra);
+    // Línea 2: los proyectos. El de gcloud y el del clúster pueden no
+    // coincidir; el plan exige avisarlo en lugar de suponer que son uno.
+    let gcloud_project = app.current_project.as_deref().unwrap_or("-");
+    let mut second = format!(" proyecto gcloud: {gcloud_project}");
+    if let Some((cluster_project, location, _)) = &gke {
+        second.push_str(&format!(
+            " · proyecto del clúster: {cluster_project} (inferido) · ubicación: {location}"
+        ));
+        if app.current_project.as_deref() != Some(cluster_project.as_str()) {
+            second.push_str(" · aviso: no son el mismo proyecto");
+        }
+    }
+    if app.projects_partial {
+        second.push_str(" · proyectos: parcial (limit)");
     }
     frame.render_widget(
-        Paragraph::new(head).style(Style::default().add_modifier(Modifier::BOLD)),
+        Paragraph::new(vec![Line::from(first), Line::from(second)])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
         area,
     );
 }
 
 fn draw_types(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    // Conteo por kind sobre el snapshot cargado: la columna deja de ser
+    // adorno y pasa a interactuar con filtrado y conteo.
+    let counts: std::collections::HashMap<&str, usize> = app
+        .resources
+        .iter()
+        .filter(|r| app.ns_filter.as_deref().is_none_or(|ns| r.namespace == ns))
+        .fold(std::collections::HashMap::new(), |mut acc, r| {
+            let display = match r.raw_kind.as_str() {
+                "HorizontalPodAutoscaler" => "HPA",
+                other => other,
+            };
+            *acc.entry(display).or_insert(0) += 1;
+            acc
+        });
     let items: Vec<ListItem> = crate::app::KINDS
         .iter()
         .enumerate()
-        .map(|(i, (label, _))| {
+        .map(|(i, (label, target))| {
             let marker = if i == app.types_sel { "> " } else { "  " };
-            ListItem::new(Line::from(format!("{marker}{label}")))
+            let count = match target {
+                Some(kind) => match counts.get(*kind) {
+                    Some(n) => format!("{:4}", n),
+                    None => format!("{:4}", 0),
+                },
+                None => format!("{:4}", app.resources.len()),
+            };
+            ListItem::new(Line::from(format!("{marker}{label} · {count}")))
         })
         .collect();
     let list = List::new(items).block(
@@ -120,14 +158,33 @@ fn draw_resources(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             )))
         })
         .collect();
-    let list = List::new(items).block(
-        Block::default()
-            .title("Recursos")
-            .borders(Borders::ALL)
-            .border_style(border_style(app.focus == crate::app::Panel::Resources))
-            .padding(Padding::horizontal(1)),
-    );
-    frame.render_widget(list, area);
+    let scope = app.ns_filter.as_deref().unwrap_or("todos los namespaces");
+    let block = Block::default()
+        .title(format!("Recursos · {scope}"))
+        .borders(Borders::ALL)
+        .border_style(border_style(app.focus == crate::app::Panel::Resources))
+        .padding(Padding::horizontal(1));
+    // Una tabla vacía tiene que decir por qué: cargando, error o vacío
+    // de verdad. Nunca una lista en blanco que no explica nada.
+    if items.is_empty() {
+        let state = &app.resources_state;
+        let text = match state.state {
+            LoadState::Idle => "elige un contexto con c".to_string(),
+            LoadState::Loading => format!("cargando workloads de {scope}…"),
+            LoadState::Empty => format!("sin recursos en {scope}"),
+            LoadState::Ready => "ningún recurso coincide con el filtro".to_string(),
+            LoadState::Error | LoadState::Stale => format!(
+                "error: {}",
+                state.error.as_deref().unwrap_or("fuente sin respuesta")
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+            area,
+        );
+        return;
+    }
+    frame.render_widget(List::new(items).block(block), area);
 }
 
 fn draw_detail(frame: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -155,6 +212,7 @@ fn draw_detail(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             l
         }
         (Some(_r), crate::app::DetailMode::Events) => match app.events_state.state {
+            gkv::model::LoadState::Idle => vec![Line::from("pulsa e para cargar los eventos")],
             gkv::model::LoadState::Loading => vec![Line::from("eventos: cargando…")],
             gkv::model::LoadState::Empty => vec![Line::from("sin eventos para este objeto")],
             gkv::model::LoadState::Error | gkv::model::LoadState::Stale => vec![
@@ -186,9 +244,15 @@ fn draw_detail(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             l.extend(clusters_block(app));
             l
         }
-        (None, _) => vec![Line::from("(sin recursos para el filtro actual)")],
+        // Sin recurso elegido el detalle no queda vacío: muestra lo que ya
+        // se sabe del contexto (kubeconfig, sin red) y sus clusters.
+        (None, _) => {
+            let mut l = context_lines(app);
+            l.extend(clusters_block(app));
+            l
+        }
     };
-    let para = Paragraph::new(lines).block(
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .title(detail_title(app))
             .borders(Borders::ALL)
@@ -196,6 +260,34 @@ fn draw_detail(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             .padding(Padding::horizontal(1)),
     );
     frame.render_widget(para, area);
+}
+
+fn context_lines(app: &App) -> Vec<Line<'_>> {
+    let Some(identity) = app.context_identity.as_ref() else {
+        return vec![Line::from("sin contexto: pulsa c para elegir uno")];
+    };
+    let mut lines = vec![
+        Line::from(format!("contexto: {}", identity.name)),
+        Line::from(format!("clúster: {}", identity.cluster)),
+        Line::from(format!(
+            "namespace del kubeconfig: {}",
+            identity
+                .namespace
+                .as_deref()
+                .unwrap_or("(ninguno, kubectl usa default)")
+        )),
+    ];
+    if let Some((project, location, cluster)) = identity.gke_parts() {
+        lines.push(Line::from(format!(
+            "GKE inferido: proyecto {project} · {location} · {cluster}"
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(
+        "workloads: {} · nodos: {} · namespaces: {}",
+        app.resources_state.state, app.nodes_state.state, app.namespaces_state.state
+    )));
+    lines
 }
 
 fn detail_title(app: &App) -> &'static str {
@@ -373,23 +465,31 @@ fn usage_links(app: &App) -> Vec<ImageLink> {
 
 fn clusters_block(app: &App) -> Vec<Line<'_>> {
     let mut lines: Vec<Line> = vec![Line::from("")];
+    let project = app.clusters_project.as_deref().unwrap_or("-");
+    // El clúster del contexto actual, para marcarlo en la lista.
+    let current = app
+        .context_identity
+        .as_ref()
+        .and_then(|i| i.gke_parts())
+        .map(|(_, _, cluster)| cluster);
     match app.clusters_state.state {
-        LoadState::Loading => lines.push(Line::from("clusters: cargando…")),
+        LoadState::Idle => lines.push(Line::from("clusters: sin pedir (p elige proyecto)")),
+        LoadState::Loading => lines.push(Line::from(format!("clusters de {project}: cargando…"))),
         LoadState::Ready => {
-            let shown = app.clusters.iter().take(3);
-            lines.push(Line::from(format!(
-                "clusters de {}:",
-                app.current_project.as_deref().unwrap_or("-")
-            )));
-            for c in shown {
-                lines.push(Line::from(format!("  {}", c)));
+            lines.push(Line::from(format!("clusters GKE de {project}:")));
+            for c in app.clusters.iter().take(5) {
+                let here = current
+                    .as_deref()
+                    .is_some_and(|name| c.split(" · ").next() == Some(name));
+                let mark = if here { "  ← el de tu contexto" } else { "" };
+                lines.push(Line::from(format!("  {c}{mark}")));
             }
-            let more = app.clusters.len().saturating_sub(3);
+            let more = app.clusters.len().saturating_sub(5);
             if more > 0 {
-                lines.push(Line::from(format!("  … y {} más", more)));
+                lines.push(Line::from(format!("  … y {more} más")));
             }
         }
-        LoadState::Empty => lines.push(Line::from("clusters: vacío")),
+        LoadState::Empty => lines.push(Line::from(format!("clusters de {project}: ninguno"))),
         LoadState::Error | LoadState::Stale => lines.push(Line::from(format!(
             "clusters: {} ({})",
             app.clusters_state.state,
@@ -502,7 +602,19 @@ fn draw_picker(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         _ => {
             for (i, item) in app.picker_items.iter().enumerate() {
                 let marker = if i == app.picker_sel { "> " } else { "  " };
-                lines.push(Line::from(format!("{marker}{}", item)));
+                let detail = if target == PickerTarget::Context {
+                    app.identities()
+                        .iter()
+                        .find(|c| &c.name == item)
+                        .map(|c| match &c.namespace {
+                            Some(ns) => format!(" · clúster {} · ns {}", c.cluster, ns),
+                            None => format!(" · clúster {}", c.cluster),
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                lines.push(Line::from(format!("{marker}{}{}", item, detail)));
             }
         }
     }

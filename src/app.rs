@@ -1,6 +1,7 @@
-use gkv::loader::{Msg, Request};
+use gkv::loader::{Msg, Request, SnapshotPart};
 use gkv::model::{EventView, LoadState, ResourceView};
 use gkv::sources::gcloud::{ArtifactPackage, ArtifactRepository, ArtifactVersion};
+use gkv::sources::kubectl::ContextIdentity;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::keys::{Action, Mode};
@@ -19,6 +20,18 @@ pub const KINDS: [(&str, Option<&str>); 8] = [
     ("HPAs", Some("HPA")),
     ("Nodes", Some("Node")),
 ];
+
+/// Primera fila del picker de namespaces: pide el snapshot de todo el
+/// clúster de forma explícita. Por defecto gkv lee un solo namespace.
+pub const ALL_NAMESPACES: &str = "(todos los namespaces)";
+
+/// Valores de la línea de comandos que fijan la selección inicial.
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    pub project: Option<String>,
+    pub context: Option<String>,
+    pub namespace: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
@@ -112,10 +125,29 @@ pub struct App {
     pub projects_state: SourceState,
     pub clusters: Vec<String>,
     pub clusters_state: SourceState,
+    /// Proyecto al que pertenece la lista de clusters mostrada.
+    pub clusters_project: Option<String>,
+
+    /// Generación esperada por cada tipo de petición. Antes había un solo
+    /// contador: abrir un picker invalidaba el snapshot en vuelo, su
+    /// respuesta se descartaba y la tabla se quedaba cargando.
+    pub snapshot_gen: u64,
+    pub active_gen: u64,
+    pub projects_gen: u64,
+    pub clusters_gen: u64,
+    pub contexts_gen: u64,
+    pub events_gen: u64,
+    pub art_gen: u64,
+    /// Selección inicial pedida en la CLI; se consume una vez.
+    pub overrides: Overrides,
 
     pub context: Option<String>,
-    pub contexts: Vec<String>,
+    pub contexts: Vec<ContextIdentity>,
     pub contexts_state: SourceState,
+    /// Identidad del contexto activo, inferida del kubeconfig SIN red:
+    /// proyecto/ubicación/clúster de la forma gke_* más el namespace
+    /// por defecto. Visible incluso con el control plane inalcanzable.
+    pub context_identity: Option<ContextIdentity>,
     pub namespaces: Vec<String>,
     pub namespaces_state: SourceState,
 
@@ -135,7 +167,12 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(requests: UnboundedSender<Request>) -> Self {
+        Self::with_overrides(requests, Overrides::default())
+    }
+
+    pub fn with_overrides(requests: UnboundedSender<Request>, overrides: Overrides) -> Self {
         let mut app = Self {
             mode: Mode::Normal,
             should_quit: false,
@@ -179,9 +216,19 @@ impl App {
             projects_state: SourceState::default(),
             clusters: Vec::new(),
             clusters_state: SourceState::default(),
+            clusters_project: None,
+            snapshot_gen: 0,
+            active_gen: 0,
+            projects_gen: 0,
+            clusters_gen: 0,
+            contexts_gen: 0,
+            events_gen: 0,
+            art_gen: 0,
+            overrides,
             context: None,
             contexts: Vec::new(),
             contexts_state: SourceState::default(),
+            context_identity: None,
             namespaces: Vec::new(),
             namespaces_state: SourceState::default(),
             resources: Vec::new(),
@@ -202,13 +249,27 @@ impl App {
 
     fn on_mount(&mut self) {
         // Detección al abrir: proyecto activo y contextos existentes.
-        self.gen += 1;
+        if let Some(project) = self.overrides.project.take() {
+            self.current_project = Some(project);
+        }
+        let gen = self.next_gen();
+        self.active_gen = gen;
+        self.contexts_gen = gen;
         self.pending_active = true;
         self.pending_contexts = true;
-        let gen = self.gen;
-        let _ = self.requests.send(Request::ActiveProject { gen });
+        // Primero los contextos: es una lectura local del kubeconfig y de
+        // ella salen el clúster, el namespace y el primer snapshot. gcloud
+        // tarda segundos en arrancar y no debe retrasarlos.
         let _ = self.requests.send(Request::Contexts { gen });
+        let _ = self.requests.send(Request::ActiveProject { gen });
         self.focus_contexts();
+    }
+
+    /// Identificador nuevo para una petición. Cada tipo guarda el suyo,
+    /// así una petición nunca invalida la respuesta de otra.
+    fn next_gen(&mut self) -> u64 {
+        self.gen += 1;
+        self.gen
     }
 
     pub fn visible_resources(&self) -> Vec<&ResourceView> {
@@ -308,36 +369,42 @@ impl App {
         }
         match target {
             PickerTarget::Project => {
-                self.current_project = Some(chosen);
-                self.clusters.clear();
-                self.clusters_state = loading();
-                self.gen += 1;
-                self.pending_clusters = true;
-                let _ = self.requests.send(Request::Clusters {
-                    gen: self.gen,
-                    project: self.current_project.clone().unwrap_or_default(),
-                });
+                self.current_project = Some(chosen.clone());
+                self.request_clusters(chosen);
             }
             PickerTarget::Context => {
                 self.apply_context(chosen);
             }
             PickerTarget::Namespace => {
-                // Elegir de nuevo el mismo namespace lo vuelve a quitar.
-                self.ns_filter = if chosen == self.ns_filter.clone().unwrap_or_default() {
-                    None
-                } else {
-                    Some(chosen)
-                };
+                // El namespace acota la consulta, no solo la vista: los
+                // recursos de otro namespace nunca se piden.
+                self.ns_filter = (chosen != ALL_NAMESPACES).then_some(chosen);
                 self.selected_uid = None;
-                self.sync_selection();
+                self.resources.clear();
+                self.resources_state = loading();
+                self.request_snapshot();
             }
         }
         self.picker = None;
     }
 
     fn apply_context(&mut self, context: String) {
+        self.context_identity = self.identities().into_iter().find(|i| i.name == context);
         self.context = Some(context);
-        self.ns_filter = None;
+        // Namespace inicial: el de la CLI (una vez) o el que el kubeconfig
+        // ya asigna al contexto; sin ninguno, el mismo "default" que usa
+        // kubectl. Nunca todo el clúster por defecto.
+        self.ns_filter = Some(
+            self.overrides
+                .namespace
+                .take()
+                .or_else(|| {
+                    self.context_identity
+                        .as_ref()
+                        .and_then(|i| i.namespace.clone())
+                })
+                .unwrap_or_else(|| "default".to_string()),
+        );
         self.selected_uid = None;
         self.namespaces.clear();
         self.namespaces_state = loading();
@@ -350,31 +417,70 @@ impl App {
         self.events_state = SourceState::default();
         self.events_for_uid = None;
         self.pending_events = false;
-        self.gen += 1;
-        self.pending_snapshot = true;
-        let _ = self.requests.send(Request::Snapshot {
-            gen: self.gen,
-            context: self.context.clone().unwrap_or_default(),
-        });
+        self.request_snapshot();
+        // Clusters del proyecto donde vive el clúster del contexto (forma
+        // gke_PROYECTO_UBICACIÓN_CLÚSTER). Sin esa forma, el proyecto activo.
+        let project = self
+            .context_identity
+            .as_ref()
+            .and_then(|i| i.gke_parts())
+            .map(|(project, _, _)| project)
+            .or_else(|| self.current_project.clone());
+        if let Some(project) = project {
+            self.request_clusters(project);
+        }
     }
 
     pub fn refresh_snapshot(&mut self) {
+        if self.context.is_none() || self.pending_snapshot || self.art_mode {
+            return; // mantener r pulsada no encola procesos duplicados
+        }
+        self.request_snapshot();
+    }
+
+    /// Pide el snapshot del contexto, acotado al namespace elegido. Una
+    /// petición nueva deja obsoleta la anterior aunque siga en vuelo.
+    fn request_snapshot(&mut self) {
         let Some(context) = self.context.clone() else {
             return;
         };
-        if self.pending_snapshot || self.art_mode {
-            return; // mantener r pulsada no encola procesos duplicados
-        }
-        self.gen += 1;
+        let gen = self.next_gen();
+        self.snapshot_gen = gen;
         self.pending_snapshot = true;
-        // Un refresco invalida cualquier carga de eventos en vuelo: sin
-        // esto su respuesta tardía se descarta y el guard bloquea la
-        // siguiente carga para siempre.
+        // Los eventos en vuelo pertenecen al snapshot anterior.
         self.pending_events = false;
         let _ = self.requests.send(Request::Snapshot {
-            gen: self.gen,
+            gen,
             context,
+            namespace: self.ns_filter.clone(),
         });
+    }
+
+    fn request_clusters(&mut self, project: String) {
+        let gen = self.next_gen();
+        self.clusters_gen = gen;
+        self.clusters.clear();
+        self.clusters_state = loading();
+        self.clusters_project = Some(project.clone());
+        self.pending_clusters = true;
+        let _ = self.requests.send(Request::Clusters { gen, project });
+    }
+
+    /// Namespaces conocidos sin llamar al clúster: los que el kubeconfig
+    /// asigna a contextos del mismo clúster. Sirve de lista cuando el RBAC
+    /// no permite `get namespaces` a nivel de clúster.
+    pub fn kubeconfig_namespaces(&self) -> Vec<String> {
+        let cluster = self.context_identity.as_ref().map(|i| i.cluster.as_str());
+        let mut list: Vec<String> = self
+            .contexts
+            .iter()
+            .filter(|c| Some(c.cluster.as_str()) == cluster)
+            .filter_map(|c| c.namespace.clone())
+            .chain(self.ns_filter.clone())
+            .collect();
+        list.sort();
+        list.dedup();
+        list
     }
 
     fn open_picker(&mut self, target: PickerTarget) {
@@ -384,32 +490,59 @@ impl App {
         self.picker_items = self.picker_list(target);
         match (target, self.picker_items.is_empty()) {
             (PickerTarget::Project, true) if !self.pending_projects => {
-                self.gen += 1;
+                let gen = self.next_gen();
+                self.projects_gen = gen;
                 self.pending_projects = true;
                 self.projects_state = loading();
-                let _ = self.requests.send(Request::Projects { gen: self.gen });
+                let _ = self.requests.send(Request::Projects { gen });
             }
             (PickerTarget::Context, true) if !self.pending_contexts => {
-                self.gen += 1;
+                let gen = self.next_gen();
+                self.contexts_gen = gen;
                 self.pending_contexts = true;
                 self.contexts_state = loading();
-                let _ = self.requests.send(Request::Contexts { gen: self.gen });
-            }
-            (PickerTarget::Namespace, true) if self.context.is_some() && !self.pending_snapshot => {
-                // Namespaces llegan con el snapshot; si no están en memoria,
-                // repetir el snapshot es la vía de carga.
-                self.refresh_snapshot();
+                let _ = self.requests.send(Request::Contexts { gen });
             }
             _ => {}
+        }
+        // El cursor arranca en la selección actual, no en la primera fila.
+        let current = match target {
+            PickerTarget::Project => self.current_project.clone(),
+            PickerTarget::Context => self.context.clone(),
+            PickerTarget::Namespace => Some(
+                self.ns_filter
+                    .clone()
+                    .unwrap_or_else(|| ALL_NAMESPACES.to_string()),
+            ),
+        };
+        if let Some(pos) = current.and_then(|c| self.picker_items.iter().position(|i| *i == c)) {
+            self.picker_sel = pos;
         }
     }
 
     pub fn picker_list(&self, target: PickerTarget) -> Vec<String> {
         match target {
             PickerTarget::Project => self.projects.clone(),
-            PickerTarget::Context => self.contexts.clone(),
-            PickerTarget::Namespace => self.namespaces.clone(),
+            PickerTarget::Context => self
+                .identities()
+                .into_iter()
+                .map(|i| i.name.clone())
+                .collect(),
+            PickerTarget::Namespace => {
+                let known = if self.namespaces.is_empty() {
+                    self.kubeconfig_namespaces()
+                } else {
+                    self.namespaces.clone()
+                };
+                std::iter::once(ALL_NAMESPACES.to_string())
+                    .chain(known)
+                    .collect()
+            }
         }
+    }
+
+    pub fn identities(&self) -> Vec<ContextIdentity> {
+        self.contexts.clone()
     }
 
     fn dispatch_normal(&mut self, action: Action) {
@@ -422,8 +555,22 @@ impl App {
                 self.selected_uid = None;
                 self.sync_selection();
             }
-            A::Up => self.move_up(),
-            A::Down => self.move_down(),
+            // Panel con foco: Tipos mueve su propio cursor; el resto de
+            // paneles comparten la fila de recursos.
+            A::Up => {
+                if self.focus == Panel::Types {
+                    self.types_sel = self.types_sel.saturating_sub(1);
+                } else {
+                    self.move_up();
+                }
+            }
+            A::Down => {
+                if self.focus == Panel::Types {
+                    self.types_sel = (self.types_sel + 1).min(crate::app::KINDS.len() - 1);
+                } else {
+                    self.move_down();
+                }
+            }
             A::PageUp => {
                 self.selected = self.selected.saturating_sub(PAGE);
                 self.sync_selection();
@@ -503,9 +650,9 @@ impl App {
         self.art_level = ArtLevel::Repos;
         if !self.art_pending && self.art_repos.is_empty() {
             self.art_pending = true;
-            self.gen += 1;
+            self.art_gen = self.next_gen();
             self.art_repos_state = loading();
-            let _ = self.requests.send(Request::ArtRepos { gen: self.gen });
+            let _ = self.requests.send(Request::ArtRepos { gen: self.art_gen });
         }
     }
 
@@ -571,12 +718,12 @@ impl App {
         if self.art_pending {
             return;
         }
-        self.gen += 1;
         match self.art_level {
             ArtLevel::Repos => {
+                self.art_gen = self.next_gen();
                 self.art_repos_state = loading();
                 self.art_pending = true;
-                let _ = self.requests.send(Request::ArtRepos { gen: self.gen });
+                let _ = self.requests.send(Request::ArtRepos { gen: self.art_gen });
             }
             ArtLevel::Packages => self.open_art_packages_for_selection(),
             ArtLevel::Versions => self.open_art_versions_for_selection(),
@@ -592,32 +739,38 @@ impl App {
             // su modo y una cobertura explícita.
             return;
         }
+        let location = repo.location().to_string();
+        let repository = repo.repo_name().to_string();
         self.art_level = ArtLevel::Packages;
         self.art_packages.clear();
         self.art_packages_state = loading();
         self.art_pending = true;
-        self.gen += 1;
+        self.art_gen = self.next_gen();
         let _ = self.requests.send(Request::ArtPackages {
-            gen: self.gen,
-            location: repo.location().to_string(),
-            repository: repo.repo_name().to_string(),
+            gen: self.art_gen,
+            location,
+            repository,
         });
     }
 
     fn open_art_versions_for_selection(&mut self) {
-        let Some(pkg) = self.art_packages.get(self.art_package_sel) else {
+        let Some(package) = self
+            .art_packages
+            .get(self.art_package_sel)
+            .map(|p| p.package_name().to_string())
+        else {
             return;
         };
         self.art_level = ArtLevel::Versions;
         self.art_versions.clear();
         self.art_versions_state = loading();
         self.art_pending = true;
-        self.gen += 1;
+        self.art_gen = self.next_gen();
         let _ = self.requests.send(Request::ArtVersions {
-            gen: self.gen,
+            gen: self.art_gen,
             location: self.art_repos[self.art_repo_sel].location().to_string(),
             repository: self.art_repos[self.art_repo_sel].repo_name().to_string(),
-            package: pkg.package_name().to_string(),
+            package,
         });
     }
 
@@ -652,13 +805,13 @@ impl App {
         if self.pending_events {
             return;
         }
-        self.gen += 1;
+        self.events_gen = self.next_gen();
         self.pending_events = true;
         self.events_for_uid = Some(uid.clone());
         self.events.clear();
         self.events_state = loading();
         let _ = self.requests.send(Request::Events {
-            gen: self.gen,
+            gen: self.events_gen,
             context: self.context.clone().unwrap_or_default(),
             namespace,
             uid,
@@ -675,7 +828,7 @@ impl App {
     pub fn handle_msg(&mut self, msg: Msg) {
         match msg {
             Msg::ActiveProject { gen, result } => {
-                if gen != self.gen {
+                if gen != self.active_gen {
                     return;
                 }
                 self.pending_active = false;
@@ -687,7 +840,7 @@ impl App {
                 }
             }
             Msg::Projects { gen, result } => {
-                if gen != self.gen {
+                if gen != self.projects_gen {
                     return;
                 }
                 self.pending_projects = false;
@@ -706,7 +859,7 @@ impl App {
                 }
             }
             Msg::Clusters { gen, result, .. } => {
-                if gen != self.gen {
+                if gen != self.clusters_gen {
                     return;
                 }
                 self.pending_clusters = false;
@@ -721,28 +874,31 @@ impl App {
                 }
             }
             Msg::Contexts { gen, result } => {
-                if gen != self.gen {
+                if gen != self.contexts_gen {
                     return;
                 }
                 self.pending_contexts = false;
                 match result {
                     Ok(load) => {
-                        self.contexts = load.list;
+                        self.contexts = load.identities;
                         self.contexts_state = ready_or_empty(&self.contexts);
                         if self.context.is_none() {
-                            let initial = load
-                                .current
-                                .filter(|c| !c.is_empty())
-                                .or_else(|| self.contexts.first().cloned());
+                            let initial = self
+                                .overrides
+                                .context
+                                .take()
+                                .or_else(|| load.current.filter(|c| !c.is_empty()))
+                                .or_else(|| self.contexts.first().map(|c| c.name.clone()));
                             if let Some(c) = initial {
-                                let gen = self.gen;
-                                self.context = Some(c.clone());
-                                self.pending_snapshot = true;
-                                let _ = self.requests.send(Request::Snapshot { gen, context: c });
+                                self.apply_context(c);
                             }
                         }
                         if self.picker == Some(PickerTarget::Context) {
-                            self.picker_items = self.contexts.clone();
+                            self.picker_items = self
+                                .identities()
+                                .into_iter()
+                                .map(|c| c.name.clone())
+                                .collect();
                         }
                     }
                     Err(e) => {
@@ -751,7 +907,7 @@ impl App {
                 }
             }
             Msg::Events { gen, result } => {
-                if gen != self.gen {
+                if gen != self.events_gen {
                     return;
                 }
                 self.pending_events = false;
@@ -778,7 +934,7 @@ impl App {
                 }
             }
             Msg::ArtRepos { gen, result } => {
-                if gen != self.gen || !self.art_mode {
+                if gen != self.art_gen || !self.art_mode {
                     return;
                 }
                 self.art_pending = false;
@@ -801,7 +957,7 @@ impl App {
                 repository,
                 result,
             } => {
-                if gen != self.gen || !self.art_mode {
+                if gen != self.art_gen || !self.art_mode {
                     return;
                 }
                 self.art_pending = false;
@@ -826,7 +982,7 @@ impl App {
                 repository,
                 package,
             } => {
-                if gen != self.gen || !self.art_mode {
+                if gen != self.art_gen || !self.art_mode {
                     return;
                 }
                 self.art_pending = false;
@@ -845,28 +1001,31 @@ impl App {
                 }
                 let _ = (location, repository, package);
             }
-            Msg::Snapshot {
-                gen,
-                context,
-                load: snapshot,
-            } => {
-                if gen != self.gen || Some(context.as_str()) != self.context.as_deref() {
+            Msg::Snapshot { gen, context, part } => {
+                if gen != self.snapshot_gen || Some(context.as_str()) != self.context.as_deref() {
                     return; // respuesta tardía de un contexto anterior
                 }
-                self.pending_snapshot = false;
-                match snapshot {
-                    Ok(snapshot_data) => {
-                        self.snapshot_time = Some(hhmmss(snapshot_data.time));
-                        match snapshot_data.namespaces {
+                match part {
+                    SnapshotPart::Namespaces(result) => {
+                        match result {
                             Ok(ns) => {
                                 self.namespaces = ns;
                                 self.namespaces_state = ready_or_empty(&self.namespaces);
                             }
-                            Err(e) => {
-                                self.namespaces_state = error_state(e.to_string());
-                            }
+                            // Con RBAC acotado a namespaces, `get namespaces`
+                            // falla: el picker usa los del kubeconfig.
+                            Err(e) => self.namespaces_state = error_state(e.to_string()),
                         }
-                        match snapshot_data.resources {
+                        if self.picker == Some(PickerTarget::Namespace) {
+                            self.picker_items = self.picker_list(PickerTarget::Namespace);
+                        }
+                    }
+                    // La parte principal libera el guard: la siguiente
+                    // petición de snapshot ya no espera a nodos ni namespaces.
+                    SnapshotPart::Resources { items, time } => {
+                        self.pending_snapshot = false;
+                        self.snapshot_time = Some(hhmmss(time));
+                        match items {
                             Ok(new) => {
                                 self.resources = new;
                                 self.resources_state = ready_or_empty(&self.resources);
@@ -881,31 +1040,21 @@ impl App {
                                 }
                             }
                         }
-                        match snapshot_data.nodes {
-                            Ok(new) => {
-                                self.nodes = new;
-                                self.nodes_state = ready_or_empty(&self.nodes);
-                            }
-                            Err(e) => {
-                                if self.nodes.is_empty() {
-                                    self.nodes_state = error_state(e.to_string());
-                                } else {
-                                    self.nodes_state = stale_state(e.to_string());
-                                }
-                            }
-                        }
-                        if self.picker == Some(PickerTarget::Namespace) {
-                            self.picker_items = self.namespaces.clone();
-                        }
                         self.sync_selection();
                     }
-                    Err(e) => {
-                        if self.last_ok {
-                            self.resources_state = stale_state(e.to_string());
-                        } else {
-                            self.resources_state = error_state(e.to_string());
+                    SnapshotPart::Nodes(result) => match result {
+                        Ok(new) => {
+                            self.nodes = new;
+                            self.nodes_state = ready_or_empty(&self.nodes);
                         }
-                    }
+                        Err(e) => {
+                            if self.nodes.is_empty() {
+                                self.nodes_state = error_state(e.to_string());
+                            } else {
+                                self.nodes_state = stale_state(e.to_string());
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -1001,20 +1150,36 @@ mod tests {
         assert_eq!(app.draft, "");
     }
 
-    #[test]
-    fn confirm_namespace_segunda_vez_quita_el_filtro() {
-        let mut app = test_app();
+    #[tokio::test]
+    async fn elegir_namespace_pide_snapshot_acotado_y_todos_es_explicito() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        while rx.try_recv().is_ok() {}
+        app.context = Some("ctx".to_string());
         app.namespaces = vec!["default".to_string(), "app".to_string()];
+
         app.open_picker(PickerTarget::Namespace);
-        app.picker_items = app.namespaces.clone();
-        app.picker_sel = 1; // "app"
+        assert_eq!(
+            app.picker_items[0], ALL_NAMESPACES,
+            "la primera fila es todos"
+        );
+        app.picker_sel = app.picker_items.iter().position(|i| i == "app").unwrap();
         app.confirm_picker(PickerTarget::Namespace);
         assert_eq!(app.ns_filter.as_deref(), Some("app"));
+        match rx.try_recv().expect("snapshot pedido al elegir namespace") {
+            Request::Snapshot { namespace, .. } => assert_eq!(namespace.as_deref(), Some("app")),
+            other => panic!("petición inesperada: {other:?}"),
+        }
+
+        // Todo el clúster solo eligiendo la fila explícita.
         app.open_picker(PickerTarget::Namespace);
-        app.picker_items = app.namespaces.clone();
-        app.picker_sel = 1;
+        app.picker_sel = 0;
         app.confirm_picker(PickerTarget::Namespace);
         assert_eq!(app.ns_filter, None);
+        match rx.try_recv().expect("snapshot de todo el clúster") {
+            Request::Snapshot { namespace, .. } => assert_eq!(namespace, None),
+            other => panic!("petición inesperada: {other:?}"),
+        }
     }
 
     #[test]
@@ -1034,20 +1199,20 @@ mod tests {
 
     #[test]
     fn snapshot_tardio_de_otro_contexto_se_descarta() {
-        use gkv::loader::SnapshotLoad;
+        use gkv::loader::SnapshotPart;
         let mut app = test_app();
         app.context = Some("nuevo-ctx".to_string());
+        // Misma generación, contexto distinto: se descarta por el contexto.
+        app.refresh_snapshot();
         let time = std::time::SystemTime::now();
         // respuesta con el contexto anterior
         let prev = gkv::loader::Msg::Snapshot {
-            gen: app.gen,
+            gen: app.snapshot_gen,
             context: "ctx-anterior".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec![]),
-                resources: Ok(vec![]),
-                nodes: Ok(vec![]),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![]),
                 time,
-            }),
+            },
         };
         app.handle_msg(prev);
         // La respuesta tardía no se aplica: la espera sigue pendiente y
@@ -1061,7 +1226,7 @@ mod tests {
 #[cfg(test)]
 mod msg_tests {
     use super::*;
-    use gkv::loader::{ContextsLoad, Msg, SnapshotLoad};
+    use gkv::loader::{ContextsLoad, Msg, SnapshotPart};
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -1076,14 +1241,27 @@ mod msg_tests {
             gen,
             result: Ok(ContextsLoad {
                 current: Some("ctx-demo".to_string()),
-                list: vec!["ctx-demo".to_string(), "b".to_string()],
+                identities: vec![ContextIdentity {
+                    name: "ctx-demo".to_string(),
+                    cluster: "gke_p1_europa_c1".to_string(),
+                    namespace: Some("default".to_string()),
+                }],
             }),
         });
         assert_eq!(app.context.as_deref(), Some("ctx-demo"));
         assert_eq!(app.contexts_state.state, LoadState::Ready);
         assert!(app.pending_snapshot, "un contexto implica snapshot");
         let req = rx.recv().await.expect("snapshot request");
-        assert!(matches!(req, Request::Snapshot { context, .. } if context == "ctx-demo"));
+        // El primer snapshot usa el namespace que el kubeconfig asigna al
+        // contexto, no todo el clúster.
+        assert!(matches!(
+            req,
+            Request::Snapshot { context, namespace, .. }
+                if context == "ctx-demo" && namespace.as_deref() == Some("default")
+        ));
+        // Y pide los clusters del proyecto donde vive su clúster.
+        let req = rx.recv().await.expect("clusters request");
+        assert!(matches!(req, Request::Clusters { project, .. } if project == "p1"));
     }
 
     #[tokio::test]
@@ -1091,22 +1269,98 @@ mod msg_tests {
         let (tx, _rx) = mpsc::unbounded_channel::<Request>();
         let mut app = App::new(tx);
         app.context = Some("ctx".to_string());
-        let gen = app.gen;
+        // La generación válida del snapshot la asigna la propia petición.
+        app.refresh_snapshot();
+        let gen = app.snapshot_gen;
         app.handle_msg(Msg::Snapshot {
             gen,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec!["default".to_string()]),
-                resources: Ok(vec![view("Pod", "p1")]),
-                nodes: Ok(vec![view("Node", "n1")]),
+            part: SnapshotPart::Namespaces(Ok(vec!["default".to_string()])),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![view("Pod", "p1")]),
                 time: std::time::SystemTime::now(),
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Ok(vec![view("Node", "n1")])),
         });
         assert_eq!(app.resources.len(), 1);
         assert_eq!(app.namespaces, vec!["default"]);
         assert_eq!(app.nodes.len(), 1);
         assert_eq!(app.resources_state.state, LoadState::Ready);
         assert!(app.snapshot_time.is_some());
+    }
+
+    #[tokio::test]
+    async fn abrir_un_picker_no_descarta_el_snapshot_en_vuelo() {
+        // Regresión del "cargando infinito": con un solo contador, abrir
+        // el picker de proyecto invalidaba el snapshot en curso, su
+        // respuesta se tiraba y pending_snapshot quedaba en true.
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        app.context = Some("ctx".to_string());
+        app.refresh_snapshot();
+        let gen = app.snapshot_gen;
+
+        app.dispatch(Action::PickProject); // petición de proyectos en medio
+        app.dispatch(Action::Back);
+        app.dispatch(Action::OpenArtifacts); // y otra de artifacts
+        app.dispatch(Action::Back);
+
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![view("Pod", "p1")]),
+                time: std::time::SystemTime::now(),
+            },
+        });
+        assert!(!app.pending_snapshot, "la respuesta libera la espera");
+        assert_eq!(app.resources_state.state, LoadState::Ready);
+        assert_eq!(app.resources.len(), 1);
+        // Y un refresco posterior vuelve a estar permitido.
+        app.refresh_snapshot();
+        assert!(app.pending_snapshot);
+    }
+
+    #[test]
+    fn fuente_nunca_pedida_no_dice_cargando() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let app = App::new(tx);
+        // Los proyectos solo se piden al abrir su picker.
+        assert_eq!(app.projects_state.state, LoadState::Idle);
+        assert_eq!(app.projects_state.state.to_string(), "sin pedir");
+    }
+
+    #[test]
+    fn namespaces_del_kubeconfig_cuando_rbac_no_deja_listarlos() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        let ctx = |name: &str, cluster: &str, ns: Option<&str>| ContextIdentity {
+            name: name.to_string(),
+            cluster: cluster.to_string(),
+            namespace: ns.map(String::from),
+        };
+        app.contexts = vec![
+            ctx("agents-dev", "gke_p_l_dev", Some("agents-master")),
+            ctx("mysim-dev", "gke_p_l_dev", Some("mysim-evolution-master")),
+            ctx("agents-prod", "gke_p_l_prod", Some("agents-prod")),
+        ];
+        app.context_identity = Some(app.contexts[1].clone());
+        app.ns_filter = Some("mysim-evolution-master".to_string());
+        // get namespaces falló (Forbidden): la lista sale del kubeconfig,
+        // solo del mismo clúster.
+        let items = app.picker_list(PickerTarget::Namespace);
+        assert_eq!(
+            items,
+            vec![ALL_NAMESPACES, "agents-master", "mysim-evolution-master"]
+        );
     }
 
     fn view(kind: &str, name: &str) -> gkv::model::ResourceView {
@@ -1126,7 +1380,7 @@ mod msg_tests {
 #[cfg(test)]
 mod stale_tests {
     use super::*;
-    use gkv::loader::{Msg, SnapshotLoad};
+    use gkv::loader::{Msg, SnapshotPart};
     use gkv::sources::SourceError;
     use tokio::sync::mpsc;
 
@@ -1144,41 +1398,59 @@ mod stale_tests {
         let (tx, _rx) = mpsc::unbounded_channel::<Request>();
         let mut app = App::new(tx);
         app.context = Some("ctx".to_string());
-        let gen = app.gen;
+        // La generación válida del snapshot la asigna la propia petición.
+        app.refresh_snapshot();
+        let gen = app.snapshot_gen;
         // primero un snapshot válido
         app.handle_msg(Msg::Snapshot {
             gen,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec!["default".to_string()]),
-                resources: Ok(vec![pod("a")]),
-                nodes: Ok(vec![]),
+            part: SnapshotPart::Namespaces(Ok(vec!["default".to_string()])),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Ok(vec![pod("a")]),
                 time: std::time::SystemTime::UNIX_EPOCH,
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Ok(vec![])),
         });
         // los errores de snapshot llegan tras un refresh (nueva generación)
         app.refresh_snapshot();
         app.handle_msg(Msg::Snapshot {
             gen: gen + 1,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Err(SourceError::Timeout {
-                    source: "kubectl namespaces",
-                }),
-                resources: Err(SourceError::Timeout {
+            part: SnapshotPart::Namespaces(Err(SourceError::Timeout {
+                source: "kubectl namespaces",
+            })),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: gen + 1,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Err(SourceError::Timeout {
                     source: "kubectl workloads",
                 }),
-                nodes: Err(SourceError::Timeout {
-                    source: "kubectl nodes",
-                }),
                 time: std::time::SystemTime::UNIX_EPOCH,
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: gen + 1,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Err(SourceError::Timeout {
+                source: "kubectl nodes",
+            })),
         });
         // El estado es Stale con datos previos y Error sin ellos; en ambos
         // casos los datos del último snapshot válido quedan intactos.
         assert_eq!(app.resources_state.state, LoadState::Stale);
         assert_eq!(app.nodes_state.state, LoadState::Error);
-        assert_eq!(app.resources_state.error.as_deref(), Some("kubectl workloads: la llamada superó el plazo y el proceso fue matado. Reintenta o sube --timeout."));
+        assert_eq!(app.resources_state.error.as_deref(), Some("kubectl workloads: sin respuesta dentro del plazo; el proceso se cortó. Con kubectl suele ser el control plane inalcanzable (VPN o red). Reintenta con r."));
         assert_eq!(app.resources[0].name, "a");
         assert_eq!(app.nodes.len(), 0);
         assert_eq!(app.namespaces_state.state, LoadState::Error);
@@ -1191,20 +1463,64 @@ mod stale_tests {
         let (tx, _rx) = mpsc::unbounded_channel::<Request>();
         let mut app = App::new(tx);
         app.context = Some("ctx".to_string());
+        app.refresh_snapshot();
         app.handle_msg(Msg::Snapshot {
-            gen: app.gen,
+            gen: app.snapshot_gen,
             context: "ctx".to_string(),
-            load: Ok(SnapshotLoad {
-                namespaces: Ok(vec![]),
-                resources: Err(SourceError::Timeout {
+            part: SnapshotPart::Namespaces(Ok(vec![])),
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: app.snapshot_gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Resources {
+                items: Err(SourceError::Timeout {
                     source: "kubectl workloads",
                 }),
-                nodes: Ok(vec![]),
                 time: std::time::SystemTime::UNIX_EPOCH,
-            }),
+            },
+        });
+        app.handle_msg(Msg::Snapshot {
+            gen: app.snapshot_gen,
+            context: "ctx".to_string(),
+            part: SnapshotPart::Nodes(Ok(vec![])),
         });
         assert_eq!(app.resources_state.state, LoadState::Error);
         // vacío legítimo en nodes no se confunde con error
         assert_eq!(app.nodes_state.state, LoadState::Empty);
+    }
+}
+
+#[cfg(test)]
+mod types_nav_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn tipos_con_foco_mueven_su_cursor_y_enter_filtran() {
+        let (tx, _rx) = mpsc::unbounded_channel::<Request>();
+        let mut app = App::new(tx);
+        app.focus = Panel::Types;
+        assert_eq!(app.types_sel, 0);
+
+        app.dispatch(Action::Down);
+        app.dispatch(Action::Down);
+        assert_eq!(
+            app.types_sel, 2,
+            "Pods en la tercera fila (All, Deploys, Pods)"
+        );
+        // j/k equivalen en el panel enfocado
+        app.dispatch(Action::Up);
+        assert_eq!(app.types_sel, 1);
+
+        // Enter aplica el filtro de ese kind
+        app.dispatch(Action::Activate);
+        assert_eq!(app.kind_filter, Some("Deployment"));
+        assert_eq!(app.focus, Panel::Types);
+
+        // El tabulador al panel de recursos devuelve el Up/Down a la tabla
+        app.focus = Panel::Resources;
+        app.types_sel = 0;
+        app.move_down();
+        let _ = &app.selected;
     }
 }

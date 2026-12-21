@@ -7,8 +7,11 @@ use serde_json::Value;
 /// explícito en los cuatro paneles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LoadState {
-    /// Carga iniciada.
+    /// Nadie ha pedido esta fuente todavía. Distinto de cargando: una
+    /// fuente sin petición nunca debe mostrar "cargando".
     #[default]
+    Idle,
+    /// Carga iniciada.
     Loading,
     /// Respuesta válida con una lista vacía.
     Empty,
@@ -23,6 +26,7 @@ pub enum LoadState {
 impl fmt::Display for LoadState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LoadState::Idle => write!(f, "sin pedir"),
             LoadState::Loading => write!(f, "cargando"),
             LoadState::Empty => write!(f, "vacío"),
             LoadState::Ready => write!(f, "datos disponibles"),
