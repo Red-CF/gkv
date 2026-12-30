@@ -36,6 +36,7 @@ async fn cada_peticion_recibe_una_respuesta() {
         .send(Request::Snapshot {
             gen: 2,
             context: "ctx-fantasma".to_string(),
+            namespace: Some("default".to_string()),
         })
         .unwrap();
     let snapshot = timeout(Duration::from_secs(10), async {

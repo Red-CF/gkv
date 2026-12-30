@@ -22,6 +22,11 @@ pub enum SourceError {
         source: &'static str,
         detail: String,
     },
+    /// Credenciales caducadas: el plugin de gcloud no puede renovar el
+    /// token sin interacción.
+    Auth {
+        source: &'static str,
+    },
     Exit {
         source: &'static str,
         detail: String,
@@ -47,7 +52,15 @@ impl SourceError {
             ProcessError::OutputLimit { stream } => SourceError::OutputLimit { source, stream },
             ProcessError::NonZero { stderr, .. } => {
                 let stderr = stderr.trim();
+                if stderr.contains("Reauthentication failed")
+                    || stderr.contains("gcloud auth login")
+                    || stderr.contains("refreshing your current auth tokens")
+                {
+                    return SourceError::Auth { source };
+                }
                 if stderr.contains("PERMISSION_DENIED")
+                    || stderr.contains("Forbidden")
+                    || stderr.contains("forbidden")
                     || stderr.contains("Required \"")
                     || stderr.contains("permission")
                 {
@@ -91,7 +104,11 @@ impl fmt::Display for SourceError {
             ),
             SourceError::Timeout { source } => write!(
                 f,
-                "{source}: la llamada superó el plazo y el proceso fue matado. Reintenta o sube --timeout."
+                "{source}: sin respuesta dentro del plazo; el proceso se cortó. Con kubectl suele ser el control plane inalcanzable (VPN o red). Reintenta con r."
+            ),
+            SourceError::Auth { source } => write!(
+                f,
+                "{source}: las credenciales de gcloud caducaron. Ejecuta gcloud auth login y pulsa r."
             ),
             SourceError::Denied { source, detail } => write!(
                 f,

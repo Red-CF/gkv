@@ -1,6 +1,6 @@
 [package]
 name = "gkv"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2021"
 description = "Read-only TUI bridging Google Cloud projects, GKE clusters and Artifact Registry image versions. Early demo: terminal shell only, data sources land in the next versions."
 license = "Apache-2.0"

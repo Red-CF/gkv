@@ -142,7 +142,7 @@ async fn kubectl_carga_contextos_namespaces_y_recursos() {
         "kc-res",
         RESOURCES_FIXTURE.trim_end(),
     ));
-    let items = k3.resources("ctx").await.expect("resources");
+    let items = k3.resources("ctx", None).await.expect("resources");
     assert_eq!(items.len(), 8, "todos los kinds del fixture");
     let pods: Vec<_> = items.iter().filter(|v| v.kind == "Pod").collect();
     assert_eq!(pods.len(), 2);
@@ -167,4 +167,87 @@ async fn binario_ausente_da_error_con_recomendacion() {
         other => panic!("expected binary missing, got {other:?}"),
     }
     assert!(err.to_string().contains("Instálalo"));
+}
+
+/// Binario falso que anota cada argumento en un fichero propio y
+/// devuelve una lista vacía. La ruta va dentro del script: nada de
+/// variables de entorno compartidas entre tests en paralelo.
+fn argv_recorder(dir: &std::path::Path, name: &str) -> (String, std::path::PathBuf) {
+    let log = dir.join(format!("{name}.argv"));
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"kind\":\"List\",\"items\":[]}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    (path.to_string_lossy().into_owned(), log)
+}
+
+#[tokio::test]
+async fn workloads_se_piden_solo_del_namespace_elegido() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, log) = argv_recorder(dir.path(), "kc-scoped");
+    kubectl(&bin)
+        .resources("ctx", Some("mysim-evolution-sta"))
+        .await
+        .expect("lista vacía válida");
+    let argv = std::fs::read_to_string(&log).unwrap();
+    let args: Vec<&str> = argv.lines().collect();
+    assert!(
+        args.contains(&"--namespace=mysim-evolution-sta"),
+        "{args:?}"
+    );
+    assert!(
+        !args.contains(&"--all-namespaces"),
+        "nunca todo el clúster: {args:?}"
+    );
+    assert!(
+        args.contains(&"--context") && args.contains(&"ctx"),
+        "{args:?}"
+    );
+
+    // Todo el clúster solo cuando se pide de forma explícita.
+    let (bin, log) = argv_recorder(dir.path(), "kc-all");
+    kubectl(&bin)
+        .resources("ctx", None)
+        .await
+        .expect("lista vacía");
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(argv.lines().any(|a| a == "--all-namespaces"), "{argv}");
+}
+
+#[tokio::test]
+async fn forbidden_y_credenciales_caducadas_se_nombran() {
+    let dir = tempfile::tempdir().unwrap();
+    let forbidden = dir.path().join("kc-forbidden");
+    std::fs::write(
+        &forbidden,
+        "#!/bin/bash\necho 'Error from server (Forbidden): pods is forbidden: User \"x\" cannot list resource \"pods\" in API group \"\" at the cluster scope' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&forbidden, Permissions::from_mode(0o755)).unwrap();
+    let err = kubectl(&forbidden.to_string_lossy())
+        .resources("ctx", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Denied { .. }), "got {err:?}");
+
+    // Mensaje real del plugin de credenciales de GKE con el token caducado.
+    let expired = dir.path().join("kc-expired");
+    std::fs::write(
+        &expired,
+        "#!/bin/bash\necho 'F1221 cred.go:166] print credential failed with error: failed to retrieve access token: ERROR: (gcloud.config.config-helper) There was a problem refreshing your current auth tokens: Reauthentication failed. cannot prompt during non-interactive execution.' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&expired, Permissions::from_mode(0o755)).unwrap();
+    let err = kubectl(&expired.to_string_lossy())
+        .resources("ctx", Some("default"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Auth { .. }), "got {err:?}");
+    assert!(err.to_string().contains("gcloud auth login"));
 }

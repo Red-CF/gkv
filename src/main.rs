@@ -20,11 +20,14 @@ struct Args {
     /// kubectl context to inspect. Defaults to the current context.
     #[arg(long)]
     context: Option<String>,
-    /// Namespace filter. Empty means all namespaces.
+    /// Namespace to read. Defaults to the namespace your kubeconfig
+    /// assigns to the context, or `default`. All namespaces only from
+    /// the picker.
     #[arg(long)]
     namespace: Option<String>,
-    /// Seconds per source process before the child is killed.
-    #[arg(long, default_value_t = 30)]
+    /// Seconds per source process before the child is killed. A scoped
+    /// read answers in a couple of seconds on a reachable cluster.
+    #[arg(long, default_value_t = 15)]
     timeout: u64,
     /// Seconds between automatic snapshot refreshes. 0 disables
     /// them (the default): the refresh stays manual with r.
@@ -72,7 +75,14 @@ fn run_loop(args: &Args) -> anyhow::Result<()> {
         Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.hide_cursor()?;
     let mut loader = gkv::loader::Loader::start(Duration::from_secs(args.timeout));
-    let mut app = App::new(loader.tx.clone());
+    let mut app = App::with_overrides(
+        loader.tx.clone(),
+        app::Overrides {
+            project: args.project.clone(),
+            context: args.context.clone(),
+            namespace: args.namespace.clone(),
+        },
+    );
 
     // Sonda de prueba para el camino de restauración tras panic (M1).
     if std::env::var_os("GKV_PANIC_PROBE").is_some() {
